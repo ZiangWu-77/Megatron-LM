@@ -382,10 +382,10 @@ class TransformerLayer(MegatronModule, BaseTransformerLayer):
 
         # Residual connection.
         residual = hidden_states
-
+        
         # Optional Input Layer norm
         input_layernorm_output = self.input_layernorm(hidden_states)
-
+        
         # Self attention.
         attention_output_with_bias = self.self_attention(
             input_layernorm_output,
@@ -398,7 +398,6 @@ class TransformerLayer(MegatronModule, BaseTransformerLayer):
             packed_seq_params=packed_seq_params,
             sequence_len_offset=sequence_len_offset,
         )
-
         # TODO: could we move `bias_dropout_add_exec_handler` itself
         # inside the module provided in the `bias_dropout_add_spec` module?
         with self.bias_dropout_add_exec_handler():
@@ -435,10 +434,9 @@ class TransformerLayer(MegatronModule, BaseTransformerLayer):
 
         # Optional Layer norm post the cross-attention.
         pre_mlp_layernorm_output = self.pre_mlp_layernorm(hidden_states)
-
+        
         # MLP.
         mlp_output_with_bias = self.mlp(pre_mlp_layernorm_output)
-
         # TODO: could we move `bias_dropout_add_exec_handler` itself
         # inside the module provided in the `bias_dropout_add_spec` module?
         with self.bias_dropout_add_exec_handler():

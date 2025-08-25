@@ -42,8 +42,9 @@ except ImportError:
         from megatron.core.transformer.torch_norm import WrappedTorchNorm
 
         LayerNormImpl = WrappedTorchNorm
-
-
+# hack
+# from megatron.core.transformer.torch_norm import WrappedTorchNorm
+# LayerNormImpl = WrappedTorchNorm
 def get_num_layers_to_build(config: TransformerConfig) -> int:
     """
     Determine the number of transformer layers to build for the current pipeline stage.
@@ -599,7 +600,6 @@ class TransformerBlock(MegatronModule):
             hidden_states = make_viewless_tensor(
                 inp=hidden_states, requires_grad=True, keep_graph=True
             )
-
         return hidden_states
 
     def sharded_state_dict(

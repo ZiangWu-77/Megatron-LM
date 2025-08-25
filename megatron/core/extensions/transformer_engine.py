@@ -41,7 +41,13 @@ from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.utils import make_sharded_tensors_for_checkpoint
 from megatron.core.utils import get_te_version, is_te_min_version
-
+from megatron.core.transformer.module import MegatronModule
+from torch.nn import LayerNorm, RMSNorm
+from typing import Mapping
+from torch import nn
+from torch import Tensor
+from typing import Mapping, Any, Callable, Optional
+import torch.nn.functional as F
 
 def _get_extra_te_kwargs(config: TransformerConfig):
     extra_transformer_engine_kwargs = {"params_dtype": config.params_dtype}
@@ -432,6 +438,515 @@ class TELayerNormColumnParallelLinear(te.pytorch.LayerNormLinear):
             f"out_features={self.out_features}, bias={self.use_bias}, TP={self.tp_size})"
         )
 
+class TorchLayerNormTEColumnParallelLinear(MegatronModule):
+    """
+    A module that combines LayerNorm and a ColumnParallelLinear layer.
+    
+    This version includes a compatibility layer to load checkpoints from the
+    original fused `te.pytorch.LayerNormLinear` layer by implementing the
+    `_load_from_state_dict` hook to handle parameter name mapping.
+    """
+
+    def __init__(
+        self,
+        input_size: int,
+        output_size: int,
+        *,
+        config: TransformerConfig,
+        init_method: Callable,
+        gather_output: bool,
+        bias: bool,
+        skip_bias_add: bool,
+        is_expert: bool,
+        skip_weight_param_allocation: bool = False,
+        tp_comm_buffer_name: Optional[str] = None,
+    ):
+        super().__init__(config=config)
+        self.config = config
+
+        # Instantiate the Layer Normalization module from PyTorch.
+        if self.config.normalization == "RMSNorm":
+            self.layernorm = RMSNorm(
+                input_size,
+                eps=self.config.layernorm_epsilon      
+            )
+        else:
+            self.layernorm = LayerNorm(
+                input_size,
+                eps=self.config.layernorm_epsilon
+            )
+
+        if self.config.layernorm_zero_centered_gamma:
+            with torch.no_grad():
+                self.layernorm.weight.zero_()
+
+        # Instantiate the Column Parallel Linear layer from Transformer Engine.
+        # self.linear = TEColumnParallelLinear(
+        #     input_size=input_size,
+        #     output_size=output_size,
+        #     config=self.config,
+        #     init_method=init_method,
+        #     gather_output=gather_output,
+        #     bias=bias,
+        #     skip_bias_add=skip_bias_add,
+        #     is_expert=is_expert,
+        #     skip_weight_param_allocation=skip_weight_param_allocation,
+        #     tp_comm_buffer_name=tp_comm_buffer_name,
+        # )
+        self.linear = TorchLinear(
+            input_size=input_size,
+            output_size=output_size,
+            config=self.config,
+            init_method=init_method,
+            gather_output=gather_output,
+            bias=bias,
+            skip_bias_add=skip_bias_add,
+            is_expert=is_expert,
+            skip_weight_param_allocation=skip_weight_param_allocation,
+            tp_comm_buffer_name=tp_comm_buffer_name,
+        )
+
+    def forward(self, x: Tensor) -> tuple[Tensor, Optional[Tensor]]:
+        """
+        Forward pass for the LayerNorm followed by the Linear layer.
+        """
+        normalized_input = self.layernorm(x)
+        output, bias = self.linear(normalized_input)
+        return output, bias
+    
+    def state_dict(self, *args, **kwargs):
+        """
+        Override state_dict to map internal parameter names back to old checkpoint names.
+        This part is for SAVING checkpoints and is correct. It ensures saved checkpoints
+        maintain the original naming convention.
+        """
+        original_state_dict = super().state_dict(*args, **kwargs)
+        
+        # Map from the new (internal) parameter names to the old (checkpoint) names.
+        key_map = {
+            'linear.weight': 'weight',
+            'linear.bias': 'bias',
+            'layernorm.weight': 'layer_norm_weight',
+            'layernorm.bias': 'layer_norm_bias',
+            'linear._extra_state': '_extra_state'
+        }
+        
+        mapped_state_dict = {}
+        for key, value in original_state_dict.items():
+            if key in key_map:
+                mapped_state_dict[key_map[key]] = value
+            else:
+                mapped_state_dict[key] = value
+        
+        return mapped_state_dict
+
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ):
+        """
+        THIS IS THE CORRECT HOOK for loading checkpoints.
+        It modifies the state_dict IN-PLACE before the default loader tries to match keys.
+        """
+        # Map from the old (checkpoint) parameter names to the new (internal) names.
+        key_map = {
+            'weight': 'linear.weight',
+            'bias': 'linear.bias',
+            'layer_norm_weight': 'layernorm.weight',
+            'layer_norm_bias': 'layernorm.bias',
+            '_extra_state': 'linear._extra_state'
+        }
+    
+        # Iterate over the old names and remap them to the new names in the state_dict.
+        for old_suffix, new_suffix in key_map.items():
+            old_key = prefix + old_suffix
+            new_key = prefix + new_suffix
+            
+            if old_key in state_dict:
+                # If the old key exists in the checkpoint, move its value to the new key.
+                state_dict[new_key] = state_dict.pop(old_key)
+        
+        # Now that the keys in state_dict are correctly named, call the default
+        # loading logic from the parent class to actually load the weights.
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+
+    def sharded_state_dict(self, prefix: str = '', sharded_offsets: tuple = (), metadata=None):
+        """
+        Generates a sharded state dictionary for checkpointing.
+        The sharding spec must use the keys that are returned by our overridden `state_dict` method.
+        """
+        # Our overridden state_dict() returns keys like 'weight', 'bias', etc.
+        state_dict = self.state_dict(prefix='', keep_vars=True)
+        
+        # The sharding specification must now use the old (external) names.
+        sharding_spec = {
+            'weight': 0,
+            'bias': 0,
+        }
+        
+        # 'layernorm_weight' and 'layernorm_bias' are not in the spec, so they will be replicated.
+        return make_sharded_tensors_for_checkpoint(
+            state_dict, prefix, sharding_spec, sharded_offsets
+        )
+
+    def __repr__(self):
+        """
+        String representation of the module.
+        """
+        return (
+            f"{type(self).__name__}("
+            f"in_features={self.linear.in_features}, "
+            f"out_features={self.linear.out_features}, "
+            f"bias={self.linear.use_bias}, "
+            f"TP={self.linear.tp_size})"
+        )
+# class TorchLayerNormColumnParallelLinear(MegatronModule):
+#     """
+#     A module that combines a standard torch.nn.LayerNorm and a Megatron-Core
+#     ColumnParallelLinear layer.
+
+#     This version is completely independent of Transformer Engine for its forward pass
+#     while maintaining the ability to load checkpoints from the original fused
+#     te.pytorch.LayerNormLinear layer.
+#     """
+
+#     def __init__(
+#         self,
+#         input_size: int,
+#         output_size: int,
+#         *,
+#         config: TransformerConfig,
+#         init_method: Callable,
+#         gather_output: bool,
+#         bias: bool,
+#         skip_bias_add: bool,
+#         is_expert: bool,
+#         skip_weight_param_allocation: bool = False,
+#         # NOTE: tp_comm_buffer_name is removed as it's a TE-specific argument
+#     ):
+#         super().__init__(config=config)
+#         self.config = config
+
+#         # 1. Layer Normalization from PyTorch (for precision)
+#         # This part remains unchanged.
+#         self.layernorm = TorchLayerNorm(
+#             input_size,
+#             eps=self.config.layernorm_epsilon
+#         )
+
+#         if self.config.layernorm_zero_centered_gamma:
+#             with torch.no_grad():
+#                 self.layernorm.weight.zero_()
+
+#         # 2. Column Parallel Linear from Megatron-Core (for precision and parallelism)
+#         # We simply swap out TEColumnParallelLinear with ColumnParallelLinear.
+#         self.linear = ColumnParallelLinear(
+#             input_size=input_size,
+#             output_size=output_size,
+#             config=self.config,
+#             init_method=init_method,
+#             gather_output=gather_output,
+#             bias=bias,
+#             skip_bias_add=skip_bias_add,
+#             is_expert=is_expert,
+#             skip_weight_param_allocation=skip_weight_param_allocation,
+#         )
+
+#     def forward(self, x: Tensor) -> tuple[Tensor, Optional[Tensor]]:
+#         """
+#         Forward pass for the LayerNorm followed by the Linear layer.
+#         """
+#         normalized_input = self.layernorm(x)
+#         output, bias = self.linear(normalized_input)
+#         return output, bias
+    
+#     # ------------------------------------------------------------------
+#     # --- The compatibility layer below does NOT need any changes! ---
+#     # ------------------------------------------------------------------
+
+#     def state_dict(self, *args, **kwargs):
+#         """
+#         Overrides state_dict to map internal parameter names back to old checkpoint names.
+#         This allows saving checkpoints that are compatible with the original fused TE layer.
+#         """
+#         original_state_dict = super().state_dict(*args, **kwargs)
+        
+#         # This mapping is still correct for the new structure.
+#         key_map = {
+#             'linear.weight': 'weight',
+#             'linear.bias': 'bias',
+#             'layernorm.weight': 'layer_norm_weight',
+#             'layernorm.bias': 'layer_norm_bias',
+#             # You discovered TEColumnParallelLinear might have _extra_state.
+#             # The standard ColumnParallelLinear doesn't, but we can leave this
+#             # mapping here for robustness when saving; it won't cause errors.
+#             'linear._extra_state': '_extra_state' 
+#         }
+        
+#         mapped_state_dict = {}
+#         for key, value in original_state_dict.items():
+#             if key in key_map:
+#                 mapped_state_dict[key_map[key]] = value
+#             else:
+#                 mapped_state_dict[key] = value
+        
+#         return mapped_state_dict
+
+#     def _load_from_state_dict(
+#         self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+#     ):
+#         """
+#         The hook for loading checkpoints, which maps old names to new names.
+#         This logic also remains unchanged.
+#         """
+#         # This reverse mapping is also still correct.
+#         key_map = {
+#             'weight': 'linear.weight',
+#             'bias': 'linear.bias',
+#             'layer_norm_weight': 'layernorm.weight',
+#             'layer_norm_bias': 'layernorm.bias',
+#             '_extra_state': 'linear._extra_state'
+#         }
+    
+#         for old_suffix, new_suffix in key_map.items():
+#             old_key = prefix + old_suffix
+#             new_key = prefix + new_suffix
+#             if old_key in state_dict:
+#                 state_dict[new_key] = state_dict.pop(old_key)
+        
+#         super()._load_from_state_dict(
+#             state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+#         )
+
+#     def sharded_state_dict(self, prefix: str = '', sharded_offsets: tuple = (), metadata=None):
+#         """
+#         Generates a sharded state dictionary. This also requires no changes.
+#         """
+#         state_dict = self.state_dict(prefix='', keep_vars=True)
+#         sharding_spec = {
+#             'weight': 0,
+#             'bias': 0,
+#         }
+#         return make_sharded_tensors_for_checkpoint(
+#             state_dict, prefix, sharding_spec, sharded_offsets
+#         )
+
+#     def __repr__(self):
+#         """
+#         String representation of the module.
+#         """
+#         return (
+#             f"{type(self).__name__}("
+#             f"in_features={self.linear.in_features}, "
+#             f"out_features={self.linear.out_features}, "
+#             f"bias={self.linear.use_bias}, "
+#             f"TP={self.config.tensor_model_parallel_size})" # Minor tweak to get TP size from config
+#         )
+# class TorchLayerNormLinear(MegatronModule):
+#     """
+#     A simple module combining torch.nn.LayerNorm and torch.nn.Linear.
+
+#     NOTE: This module is NOT tensor-parallel. It is intended for single-GPU
+#     execution (tensor_model_parallel_size=1) for debugging or validation.
+#     It includes a compatibility layer to load unsharded checkpoints saved
+#     from the original fused TE layer.
+#     """
+
+#     def __init__(
+#         self,
+#         input_size: int,
+#         output_size: int,
+#         *,
+#         config: TransformerConfig,
+#         init_method: Callable,
+#         gather_output: bool,
+#         bias: bool,
+#         skip_bias_add: bool,
+#         is_expert: bool,
+#         skip_weight_param_allocation: bool = False,
+#         tp_comm_buffer_name: Optional[str] = None,
+#     ):
+#         super().__init__(config=config)
+        
+#         # 1. Layer Normalization from PyTorch
+#         self.layernorm = TorchLayerNorm(
+#             input_size,
+#             eps=config.layernorm_epsilon
+#         )
+#         if config.layernorm_zero_centered_gamma:
+#             with torch.no_grad():
+#                 self.layernorm.weight.zero_()
+
+#         # 2. Standard Linear layer from PyTorch
+#         self.linear = nn.Linear(input_size, output_size, bias=bias)
+
+#         # Apply Megatron's specific initialization, as nn.Linear's default
+#         # is likely different from what the original model used.
+#         if not skip_weight_param_allocation:
+#             init_method(self.linear.weight)
+#             if self.linear.bias is not None:
+#                 with torch.no_grad():
+#                     self.linear.bias.zero_()
+
+#     def forward(self, x: Tensor) -> tuple[Tensor, Optional[Tensor]]:
+#         """
+#         Forward pass.
+#         """
+#         normalized_input = self.layernorm(x)
+#         # nn.Linear internally adds the bias.
+#         output = self.linear(normalized_input)
+#         # Return a tuple to maintain API compatibility with the parallel layers.
+#         # The second element is None because the bias is already added.
+#         return output, None
+
+#     # --- Compatibility layer for loading single-GPU checkpoints ---
+
+#     def state_dict(self, *args, **kwargs):
+#         """
+#         Maps internal names back to the original checkpoint names for saving.
+#         """
+#         original_state_dict = super().state_dict(*args, **kwargs)
+#         key_map = {
+#             'weight': 'linear.weight',
+#             'bias': 'linear.bias',
+#             'layer_norm_weight': 'layernorm.weight',
+#             'layer_norm_bias': 'layernorm.bias',
+#             '_extra_state': 'linear._extra_state'
+#         }
+#         mapped_state_dict = {}
+#         for key, value in original_state_dict.items():
+#             if key in key_map:
+#                 mapped_state_dict[key_map[key]] = value
+#             else:
+#                 mapped_state_dict[key] = value
+#         return mapped_state_dict
+
+#     def _load_from_state_dict(
+#         self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+#     ):
+#         """
+#         Hook to map checkpoint names to internal names before loading.
+#         """
+#         key_map = {
+#             'weight': 'linear.weight',
+#             'bias': 'linear.bias',
+#             'layer_norm_weight': 'layernorm.weight',
+#             'layer_norm_bias': 'layernorm.bias',
+#             'linear._extra_state': '_extra_state'
+#         }
+#         for old_suffix, new_suffix in key_map.items():
+#             old_key = prefix + old_suffix
+#             new_key = prefix + new_suffix
+#             if old_key in state_dict:
+#                 state_dict[new_key] = state_dict.pop(old_key)
+        
+#         super()._load_from_state_dict(
+#             state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+#         )
+    
+#     # This module does not support sharded state dicts, so we don't implement sharded_state_dict.
+#     # The base class implementation will be used.
+
+#     def __repr__(self):
+#         return (
+#             f"{type(self).__name__}(in_features={self.linear.in_features}, "
+#             f"out_features={self.linear.out_features}, bias={self.linear.bias is not None})"
+#         )
+class TorchLinear(torch.nn.Module):
+    """
+    A simplified, non-parallel version of RowParallelLinear, designed for
+    compatibility with existing checkpoints by correctly mapping parameter names
+    and ignoring irrelevant state keys like `_extra_state`.
+    """
+    def __init__(
+        self,
+        input_size: int,
+        output_size: int,
+        *,
+        config: ModelParallelConfig,
+        init_method: Callable,
+        bias: bool,
+        skip_bias_add: bool,
+        **kwargs, # Catch unused parallel-specific arguments
+    ):
+        super().__init__()
+        self.input_size = input_size
+        self.output_size = output_size
+        self.skip_bias_add = skip_bias_add
+
+        # The core component is a standard nn.Linear layer.
+        self.linear = torch.nn.Linear(
+            self.input_size,
+            self.output_size,
+            bias=bias,
+            device=torch.cuda.current_device() if not config.use_cpu_initialization else None,
+            dtype=config.params_dtype,
+        )
+
+        # Initialize bias to zero for consistency.
+        if config.perform_initialization and bias:
+            with torch.no_grad():
+                self.linear.bias.zero_()
+
+    def forward(self, input_):
+        """Forward pass using torch.nn.functional.linear for `skip_bias_add` control."""
+        self.skip_bias_add = False
+        if not self.skip_bias_add:
+            output = self.linear(input_)
+            output_bias = None
+        else:
+            output = F.linear(input_, self.linear.weight)
+            output_bias = self.linear.bias
+        return output, output_bias
+
+    def state_dict(self, *args, **kwargs):
+        """
+        Override to map internal `linear.weight`/`linear.bias` back to `weight`/`bias`
+        when saving a checkpoint, maintaining the original format.
+        """
+        original_state_dict = super().state_dict(*args, **kwargs)
+        key_map = {'linear.weight': 'weight', 'linear.bias': 'bias'}
+        mapped_state_dict = {}
+        for key, value in original_state_dict.items():
+            found_mapping = False
+            for internal_suffix, original_suffix in key_map.items():
+                if key.endswith(internal_suffix):
+                    new_key = key[:-len(internal_suffix)] + original_suffix
+                    mapped_state_dict[new_key] = value
+                    found_mapping = True
+                    break
+            if not found_mapping:
+                mapped_state_dict[key] = value
+        return mapped_state_dict
+
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ):
+        """
+        The definitive hook for loading checkpoints.
+        1. Maps `weight` and `bias` to the internal `self.linear` module.
+        2. Explicitly removes the `_extra_state` key to prevent "Unexpected key" errors.
+        """
+        # --- Step 1: Map the parameter names from checkpoint format to our internal format ---
+        key_map = {'weight': 'linear.weight', 'bias': 'linear.bias'}
+        for old_suffix, new_suffix in key_map.items():
+            old_key = prefix + old_suffix
+            new_key = prefix + new_suffix
+            if old_key in state_dict:
+                state_dict[new_key] = state_dict.pop(old_key)
+
+        # --- Step 2: Explicitly remove the problematic `_extra_state` key ---
+        # This is the most direct way to solve the "Unexpected key" error. We are
+        # telling the loader to simply ignore this piece of metadata.
+        extra_state_key = prefix + '_extra_state'
+        if extra_state_key in state_dict:
+            state_dict.pop(extra_state_key)
+        
+        # --- Step 3: Call the default loader with the cleaned and remapped state_dict ---
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
 
 class TEColumnParallelLinear(TELinear):
     """
@@ -791,7 +1306,6 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
             attention_bias_kwargs = dict(
                 core_attention_bias_type='post_scale_bias', core_attention_bias=attention_bias
             )
-
         if self.te_forward_mask_type:
             if qkv_format == 'thd' and is_te_min_version("1.7.0"):
                 # thd format uses flash attention with cuDNN kernel which requires is_padding=True,

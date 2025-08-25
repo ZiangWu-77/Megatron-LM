@@ -25,7 +25,6 @@ class WrappedTorchNorm:
         assert (
             not config.layernorm_zero_centered_gamma
         ), f"zero_centered_gamma not supported by torch LayerNorm"
-
         assert not config.persist_layer_norm, f"persist_layer_norm not supported by torch LayerNorm"
 
         assert not config.sequence_parallel, f"sequence parallel not supported by torch LayerNorm"

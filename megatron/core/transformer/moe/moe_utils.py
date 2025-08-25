@@ -62,9 +62,14 @@ def switch_load_balancing_loss_func(
     # (tokens_per_expert/(num_tokens*topk))) * num_experts * moe_aux_loss_coeff.
     # This can be simplified to fuse the division and multiplication operations.
     aggregated_probs_per_expert = probs.sum(dim=0)
+    # if torch.distributed.get_rank() == 0:
+    #     print("aggregated_probs_per_expert:", aggregated_probs_per_expert.detach().cpu().numpy())
+    #     print("tokens_per_expert:", tokens_per_expert.detach().cpu().numpy())
     aux_loss = torch.sum(aggregated_probs_per_expert * tokens_per_expert) * (
         num_experts * moe_aux_loss_coeff / (num_tokens * num_tokens * topk)
     )
+    # if torch.distributed.get_rank() == 0:
+    #     print("aux_loss:", aux_loss.item())
     return aux_loss
 
 

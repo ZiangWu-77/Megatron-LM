@@ -1184,7 +1184,7 @@ class RowParallelLinear(torch.nn.Module):
             sequence_parallel=False,
             grad_output_buffer=None,
         )
-
+        # self.skip_bias_add = False
         # All-reduce across all the partitions.
         if self.explicit_expert_comm:
             assert self.skip_bias_add
