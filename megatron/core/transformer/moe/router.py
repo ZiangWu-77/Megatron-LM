@@ -19,6 +19,9 @@ from megatron.core.transformer.moe.moe_utils import (
     z_loss_func,
 )
 from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.core import parallel_state
+
+import torch.distributed as dist
 
 
 class Router(ABC, MegatronModule):
@@ -40,12 +43,15 @@ class Router(ABC, MegatronModule):
         # Initialize the gate weights.
         # TODO: Add support for GPU initialization, which requires updating the golden values.
         self.weight = torch.nn.Parameter(
-            torch.empty((self.config.num_moe_experts, self.config.hidden_size), dtype=torch.float32)
+            torch.empty(
+                (self.config.num_moe_experts, self.config.hidden_size),
+                dtype=torch.float32,
+            )
         )
         if config.perform_initialization:
             config.init_method(self.weight)
         self.weight.data = self.weight.data.to(dtype=config.params_dtype)
-        setattr(self.weight, 'sequence_parallel', config.sequence_parallel)
+        setattr(self.weight, "sequence_parallel", config.sequence_parallel)
 
     def gating(self, input: torch.Tensor):
         """Forward pass of the router gate.
@@ -56,9 +62,10 @@ class Router(ABC, MegatronModule):
         Returns:
             torch.Tensor: Logits tensor.
         """
-        if self.weight.device.type == 'cpu':
+        if self.weight.device.type == "cpu":
             # move weights to GPU
-            self.weight.data = self.weight.data.to(device=torch.cuda.current_device())
+            self.weight.data = self.weight.data.to(
+                device=torch.cuda.current_device())
         logits = torch.nn.functional.linear(input, self.weight)
         return logits
 
@@ -108,12 +115,13 @@ class TopKRouter(Router):
         self.enable_expert_bias = self.config.moe_router_enable_expert_bias
         if self.enable_expert_bias:
             self.register_buffer(
-                'local_tokens_per_expert',
+                "local_tokens_per_expert",
                 torch.zeros(self.config.num_moe_experts, dtype=torch.float32),
                 persistent=False,
             )
             self.register_buffer(
-                'expert_bias', torch.zeros(self.config.num_moe_experts, dtype=torch.float32)
+                "expert_bias",
+                torch.zeros(self.config.num_moe_experts, dtype=torch.float32),
             )
         else:
             self.local_tokens_per_expert = None
@@ -134,10 +142,14 @@ class TopKRouter(Router):
             if self.topk == 1:
                 logits = torch.sigmoid(logits)
             else:  # k > 1
-                logits = torch.softmax(logits, dim=-1, dtype=torch.float32).type_as(logits)
+                logits = torch.softmax(logits, dim=-1, dtype=torch.float32).type_as(
+                    logits
+                )
             return logits
 
-        assert self.config.moe_aux_loss_coeff == 0, "Sinkhorn routing does not support aux loss."
+        assert self.config.moe_aux_loss_coeff == 0, (
+            "Sinkhorn routing does not support aux loss."
+        )
         if self.training:
             with torch.no_grad():
                 norm_logits = sinkhorn(
@@ -151,6 +163,19 @@ class TopKRouter(Router):
         map = torch.zeros_like(logits).int().scatter(1, indices, 1).bool()
         scores = logits * map
         return scores, map
+
+    def log_load_balancing_state(
+        self,
+        tokens_per_expert,
+        layer_number,
+    ):
+        tracker = parallel_state.get_moe_layer_wise_load_state_tracker()
+        if "load_state" not in tracker:
+            tracker["load_state"] = {}
+        tracker["load_state"][str(layer_number)] = tokens_per_expert
+        # print("tracker:", tracker)
+        # fresh_tracker = parallel_state.get_moe_layer_wise_load_state_tracker()
+        # print("fresh_tracker:", fresh_tracker)
 
     def aux_loss_load_balancing(self, logits: torch.Tensor):
         """Apply loss-based load balancing to the logits tensor.
@@ -176,6 +201,9 @@ class TopKRouter(Router):
             score_function=self.score_function,
             expert_bias=self.expert_bias,
         )
+        self.log_load_balancing_state(
+            tokens_per_expert.cpu().numpy(), self.layer_number
+        )
 
         if self.training:
             # Apply load balancing loss
@@ -191,7 +219,9 @@ class TopKRouter(Router):
             )
         return probs, routing_map
 
-    def seq_aux_loss_load_balancing(self, logits: torch.Tensor, bsz: int, seq_length: int):
+    def seq_aux_loss_load_balancing(
+        self, logits: torch.Tensor, bsz: int, seq_length: int
+    ):
         """Apply loss-based load balancing to the logits tensor."""
 
         probs, routing_map, tokens_per_expert = topk_softmax_with_capacity(
@@ -237,10 +267,13 @@ class TopKRouter(Router):
             sequence_partition_group = parallel_state.get_context_parallel_group()
             moe_aux_loss_coeff /= parallel_state.get_tensor_model_parallel_world_size()
         elif parallel_state.get_tensor_and_context_parallel_world_size() > 1:
-            sequence_partition_group = parallel_state.get_tensor_and_context_parallel_group()
+            sequence_partition_group = (
+                parallel_state.get_tensor_and_context_parallel_group()
+            )
 
         aux_loss = load_balancing_loss_func(
-            moe_aux_loss_coeff=moe_aux_loss_coeff, sequence_partition_group=sequence_partition_group
+            moe_aux_loss_coeff=moe_aux_loss_coeff,
+            sequence_partition_group=sequence_partition_group,
         )
         save_to_aux_losses_tracker(
             "load_balancing_loss",
@@ -270,7 +303,10 @@ class TopKRouter(Router):
             z_loss = z_loss_func(logits, moe_z_loss_coeff)
             logits = MoEAuxLossAutoScaler.apply(logits, z_loss)
             save_to_aux_losses_tracker(
-                "z_loss", z_loss / moe_z_loss_coeff, self.layer_number, self.config.num_layers
+                "z_loss",
+                z_loss / moe_z_loss_coeff,
+                self.layer_number,
+                self.config.num_layers,
             )
         return logits
 
@@ -321,7 +357,9 @@ class TopKRouter(Router):
         elif self.routing_type == "aux_loss":
             scores, routing_map = self.aux_loss_load_balancing(logits)
         elif self.routing_type == "seq_aux_loss":
-            scores, routing_map = self.seq_aux_loss_load_balancing(logits, bsz, seq_length)
+            scores, routing_map = self.seq_aux_loss_load_balancing(
+                logits, bsz, seq_length
+            )
         elif self.routing_type == "none":
             # A naive top-k routing without load balancing
             scores, routing_map, _ = topk_softmax_with_capacity(
@@ -339,7 +377,8 @@ class TopKRouter(Router):
                 expert_bias=self.expert_bias,
             )
         else:
-            raise ValueError(f"Unsupported MoE routing type: {self.routing_type}")
+            raise ValueError(f"Unsupported MoE routing type: {
+                             self.routing_type}")
         # Prevent extra local tokens accumulation on evaluation or activation recomputation
         if self.enable_expert_bias and torch.is_grad_enabled():
             with torch.no_grad():

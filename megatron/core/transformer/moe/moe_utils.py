@@ -7,6 +7,7 @@ import torch
 
 from megatron.core import parallel_state
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
+import numpy as np
 
 try:
     from megatron.core.extensions.transformer_engine import (
@@ -52,8 +53,10 @@ def switch_load_balancing_loss_func(
     if sequence_partition_group is not None:
         # We can keep `aggregated_probs_per_expert` local since we don't need the gradient for
         # `tokens_per_expert`, saving one allreduce operation for `aggregated_probs_per_expert`.
-        num_sub_sequence = torch.distributed.get_world_size(sequence_partition_group)
-        torch.distributed.all_reduce(tokens_per_expert, group=sequence_partition_group)
+        num_sub_sequence = torch.distributed.get_world_size(
+            sequence_partition_group)
+        torch.distributed.all_reduce(
+            tokens_per_expert, group=sequence_partition_group)
 
     num_tokens = probs.shape[0] * num_sub_sequence
     num_experts = probs.shape[1]
@@ -113,14 +116,18 @@ def sequence_load_balancing_loss_func(
     # or Context Parallelism, compute the gradient of the auxiliary loss with respect to the full
     # sequence.
     if sequence_partition_group is not None:
-        num_sub_sequence = torch.distributed.get_world_size(sequence_partition_group)
+        num_sub_sequence = torch.distributed.get_world_size(
+            sequence_partition_group)
         seq_length *= num_sub_sequence
         probs_for_aux_loss = gather_from_sequence_parallel_region(
             probs_for_aux_loss, group=sequence_partition_group
         )
 
-    cost_coeff = routing_map.sum(dim=0, dtype=torch.float).div_(seq_length * topk / num_experts)
-    seq_aux_loss = (cost_coeff * probs_for_aux_loss.mean(dim=0)).sum(dim=1).mean()
+    cost_coeff = routing_map.sum(dim=0, dtype=torch.float).div_(
+        seq_length * topk / num_experts
+    )
+    seq_aux_loss = (cost_coeff * probs_for_aux_loss.mean(dim=0)
+                    ).sum(dim=1).mean()
     seq_aux_loss *= moe_aux_loss_coeff
 
     return seq_aux_loss
@@ -137,7 +144,8 @@ def z_loss_func(logits, z_loss_coeff):
         torch.Tensor: The logits after applying the z-loss.
     """
 
-    z_loss = torch.mean(torch.square(torch.logsumexp(logits, dim=-1))) * z_loss_coeff
+    z_loss = torch.mean(torch.square(
+        torch.logsumexp(logits, dim=-1))) * z_loss_coeff
     return z_loss
 
 
@@ -152,13 +160,16 @@ def sinkhorn(cost: torch.Tensor, tol: float = 0.0001):
     d1_old = d1
     while error > tol:
         d0 = (1 / d0.size(0)) * 1 / (torch.sum(d1 * cost, 1) + eps)
-        d1 = (1 / d1.size(0)) * 1 / (torch.sum(d0.unsqueeze(1) * cost, 0) + eps)
+        d1 = (1 / d1.size(0)) * 1 / \
+            (torch.sum(d0.unsqueeze(1) * cost, 0) + eps)
         error = torch.mean(torch.abs(d1_old - d1))
         d1_old = d1
     return d1 * cost * d0.unsqueeze(1)
 
 
-def get_capacity(num_tokens: int, num_experts: int, capacity_factor: float, min_capacity=None):
+def get_capacity(
+    num_tokens: int, num_experts: int, capacity_factor: float, min_capacity=None
+):
     """
     Calculate the capacity of each expert.
 
@@ -209,7 +220,8 @@ class MoEAuxLossAutoScaler(torch.autograd.Function):
         """
         (aux_loss,) = ctx.saved_tensors
         aux_loss_backward_scale = MoEAuxLossAutoScaler.main_loss_backward_scale
-        scaled_aux_loss_grad = torch.ones_like(aux_loss) * aux_loss_backward_scale
+        scaled_aux_loss_grad = torch.ones_like(
+            aux_loss) * aux_loss_backward_scale
         return grad_output, scaled_aux_loss_grad
 
     @staticmethod
@@ -251,7 +263,9 @@ def permute(
     """
     if fused:
         if not HAVE_TE or fused_permute is None:
-            raise ValueError("fused_permute is not available. Please install TE >= 2.1.0.")
+            raise ValueError(
+                "fused_permute is not available. Please install TE >= 2.1.0."
+            )
         return fused_permute(tokens, routing_map, num_out_tokens)
 
     num_tokens, hidden = tokens.shape
@@ -274,7 +288,9 @@ def permute(
 
         # Create a dense expert-to-token mapping from the sparse token-to-expert mapping
         token_indices = (
-            torch.arange(num_tokens, device=routing_map.device).unsqueeze(0).expand(num_experts, -1)
+            torch.arange(num_tokens, device=routing_map.device)
+            .unsqueeze(0)
+            .expand(num_experts, -1)
         )
         sorted_indices = token_indices.masked_select(routing_map)
 
@@ -319,7 +335,9 @@ def unpermute(
     """
     if fused:
         if not HAVE_TE or fused_unpermute is None:
-            raise ValueError("fused_unpermute is not available. Please install TE >= 2.1.0.")
+            raise ValueError(
+                "fused_unpermute is not available. Please install TE >= 2.1.0."
+            )
         return fused_unpermute(permuted_tokens, sorted_indices, probs, restore_shape)
 
     _, hidden = restore_shape
@@ -336,14 +354,19 @@ def unpermute(
             probs_T_1D = probs.T.contiguous().view(-1)
 
             # get 1D indices of the probs selected by routing_map
-            indices_dim0 = torch.arange(num_experts, device=routing_map.device).unsqueeze(-1)
+            indices_dim0 = torch.arange(
+                num_experts, device=routing_map.device
+            ).unsqueeze(-1)
             indices_dim1 = sorted_indices.view(num_experts, capacity)
-            indices_1D = (indices_dim0 * num_unpermuted_tokens + indices_dim1).view(-1)
+            indices_1D = (indices_dim0 * num_unpermuted_tokens +
+                          indices_dim1).view(-1)
 
             # get probs from indices
             permuted_probs = probs_T_1D.index_select(0, indices_1D)
         else:
-            permuted_probs = probs.T.contiguous().masked_select(routing_map.T.contiguous())
+            permuted_probs = probs.T.contiguous().masked_select(
+                routing_map.T.contiguous()
+            )
         permuted_tokens = permuted_tokens * permuted_probs.unsqueeze(-1)
 
     # Create an output tensor filled with zeros
@@ -351,12 +374,17 @@ def unpermute(
         restore_shape, device=permuted_tokens.device, dtype=permuted_tokens.dtype
     )
     # Scatter add the permuted_input back to the original positions
-    output_tokens.scatter_add_(0, sorted_indices.unsqueeze(1).expand(-1, hidden), permuted_tokens)
+    output_tokens.scatter_add_(
+        0, sorted_indices.unsqueeze(1).expand(-1, hidden), permuted_tokens
+    )
     return output_tokens
 
 
 def sort_chunks_by_idxs(
-    input: torch.Tensor, split_sizes: torch.Tensor, sorted_idxs: torch.Tensor, fused: bool = False
+    input: torch.Tensor,
+    split_sizes: torch.Tensor,
+    sorted_idxs: torch.Tensor,
+    fused: bool = False,
 ):
     """Split and sort the input tensor based on the split_sizes and sorted indices."""
     if fused:
@@ -408,7 +436,9 @@ def group_limited_topk(
         Tuple[torch.Tensor, torch.Tensor]: Probs and indices tensor.
     """
     # Organize the experts into groups
-    group_scores = scores.view(num_tokens, num_groups, -1).topk(2, dim=-1)[0].sum(dim=-1)
+    group_scores = (
+        scores.view(num_tokens, num_groups, -1).topk(2, dim=-1)[0].sum(dim=-1)
+    )
     group_idx = torch.topk(group_scores, k=group_topk, dim=-1, sorted=False)[1]
     group_mask = torch.zeros_like(group_scores)
     group_mask.scatter_(1, group_idx, 1)
@@ -420,7 +450,7 @@ def group_limited_topk(
         .reshape(num_tokens, -1)
     )
 
-    masked_scores = scores.masked_fill(~score_mask.bool(), float('-inf'))
+    masked_scores = scores.masked_fill(~score_mask.bool(), float("-inf"))
     probs, top_indices = torch.topk(masked_scores, k=topk, dim=-1)
 
     return probs, top_indices
@@ -468,7 +498,9 @@ def topk_softmax_with_capacity(
             - tokens_per_expert (torch.Tensor): A tensor of shape [num_experts] containing
               the number of local tokens assigned to each expert before dropping and padding.
     """
-    assert logits.dim() == 2, f"Expected 2D logits [num_tokens, num_experts], got {logits.dim()}."
+    assert logits.dim() == 2, (
+        f"Expected 2D logits [num_tokens, num_experts], got {logits.dim()}."
+    )
     num_tokens, num_experts = logits.shape
 
     def compute_topk(scores, topk, num_groups=None, group_topk=None):
@@ -486,20 +518,31 @@ def topk_softmax_with_capacity(
 
     if score_function == "softmax":
         if use_pre_softmax:
-            scores = torch.softmax(logits, dim=-1, dtype=torch.float32).type_as(logits)
-            probs, top_indices = compute_topk(scores, topk, num_groups, group_topk)
+            scores = torch.softmax(
+                logits, dim=-1, dtype=torch.float32).type_as(logits)
+            probs, top_indices = compute_topk(
+                scores, topk, num_groups, group_topk)
         else:
-            scores, top_indices = compute_topk(logits, topk, num_groups, group_topk)
-            probs = torch.softmax(scores, dim=-1, dtype=torch.float32).type_as(logits)
+            scores, top_indices = compute_topk(
+                logits, topk, num_groups, group_topk)
+            probs = torch.softmax(
+                scores, dim=-1, dtype=torch.float32).type_as(logits)
     elif score_function == "sigmoid":
         scores = torch.sigmoid(logits)
         if expert_bias is not None:
             scores_for_routing = scores + expert_bias
-            _, top_indices = compute_topk(scores_for_routing, topk, num_groups, group_topk)
-            scores = torch.gather(scores, dim=1, index=top_indices).type_as(logits)
+            _, top_indices = compute_topk(
+                scores_for_routing, topk, num_groups, group_topk
+            )
+            scores = torch.gather(
+                scores, dim=1, index=top_indices).type_as(logits)
         else:
-            scores, top_indices = compute_topk(scores, topk, num_groups, group_topk)
-        probs = scores / (scores.sum(dim=-1, keepdim=True) + 1e-20) if topk > 1 else scores
+            scores, top_indices = compute_topk(
+                scores, topk, num_groups, group_topk)
+        probs = (
+            scores / (scores.sum(dim=-1, keepdim=True) +
+                      1e-20) if topk > 1 else scores
+        )
     else:
         raise ValueError(f"Invalid score_function: {score_function}")
 
@@ -517,7 +560,9 @@ def topk_softmax_with_capacity(
     else:
         # TopK with capacity
         expert_capacity = get_capacity(
-            num_tokens=num_tokens * topk, num_experts=num_experts, capacity_factor=capacity_factor
+            num_tokens=num_tokens * topk,
+            num_experts=num_experts,
+            capacity_factor=capacity_factor,
         )
 
         # Maskout exceeded tokens
@@ -525,10 +570,16 @@ def topk_softmax_with_capacity(
             _, capacity_indices = torch.topk(
                 topk_masked_gates, k=expert_capacity, dim=0, sorted=False
             )
-            capacity_mask = torch.zeros_like(logits).scatter(0, capacity_indices, 1).bool()
+            capacity_mask = (
+                torch.zeros_like(logits).scatter(0, capacity_indices, 1).bool()
+            )
         elif drop_policy == "position":
-            _, capacity_indices = torch.topk(topk_map.int(), k=expert_capacity, dim=0, sorted=False)
-            capacity_mask = torch.zeros_like(logits).scatter(0, capacity_indices, 1).bool()
+            _, capacity_indices = torch.topk(
+                topk_map.int(), k=expert_capacity, dim=0, sorted=False
+            )
+            capacity_mask = (
+                torch.zeros_like(logits).scatter(0, capacity_indices, 1).bool()
+            )
         else:
             raise ValueError(f"Invalid drop_policy: {drop_policy}")
 
@@ -567,7 +618,9 @@ def save_to_aux_losses_tracker(
     if name not in tracker:
         tracker[name] = {}
         tracker[name]["values"] = torch.zeros(num_layers, device=loss.device)
-    tracker[name]["values"][layer_number - 1] += loss.detach()  # Aggregate the loss for the layer.
+    tracker[name]["values"][layer_number - 1] += (
+        loss.detach()
+    )  # Aggregate the loss for the layer.
     tracker[name]["reduce_group"] = reduce_group
     tracker[name]["avg_group"] = avg_group
 
@@ -581,6 +634,13 @@ def clear_aux_losses_tracker():
         tracker[name]["avg_group"] = None
 
 
+def clear_load_state_tracker():
+    tracker = parallel_state.get_moe_layer_wise_load_state_tracker()
+    for name in tracker:
+        for layer in tracker[name]:
+            tracker[name][layer] = None
+
+
 def reduce_aux_losses_tracker_across_ranks():
     """Collect and reduce the auxiliary losses across ranks."""
     tracker = parallel_state.get_moe_layer_wise_logging_tracker()
@@ -591,23 +651,52 @@ def reduce_aux_losses_tracker_across_ranks():
             values, group=parallel_state.get_pipeline_model_parallel_group()
         )
         # Reduce aux losses across ranks.
-        if tracker[name].get('reduce_group') is not None:
-            torch.distributed.all_reduce(values, group=tracker[name].get('reduce_group'))
-        if tracker[name].get('avg_group') is not None:
+        if tracker[name].get("reduce_group") is not None:
             torch.distributed.all_reduce(
-                values, group=tracker[name]['avg_group'], op=torch.distributed.ReduceOp.AVG
+                values, group=tracker[name].get("reduce_group")
+            )
+        if tracker[name].get("avg_group") is not None:
+            torch.distributed.all_reduce(
+                values,
+                group=tracker[name]["avg_group"],
+                op=torch.distributed.ReduceOp.AVG,
             )
 
 
+# def reduce_load_state_tracker_across_ranks():
+#     """Collect and reduce the load state fractions across ranks"""
+#     tracker = parallel_state.get_moe_layer_wise_load_state_tracker()
+#     load_state_dict = tracker["load_state"]
+#     for layer in load_state_dict.values():
+#         if tracker["load_state"].get("reduce_group") is not None:
+#             torch.distributed.all_reduce(
+#                 load_state_dict[layer], group=tracker["load_state"].get(
+#                     "reduce_group")
+#             )
+#         if tracker["load_state"].get("avg_group") is not None:
+#             torch.distributed.all_reduce(
+#                 load_state_dict[layer],
+#                 group=tracker["load_state"].get("avg_group"),
+#                 op=torch.distributed.ReduceOp.AVG,
+#             )
+
+
 def track_moe_metrics(
-    loss_scale, iteration, writer, wandb_writer=None, total_loss_dict=None, per_layer_logging=False
+    loss_scale,
+    iteration,
+    writer,
+    wandb_writer=None,
+    total_loss_dict=None,
+    per_layer_logging=False,
 ):
     """Track the MoE metrics for logging."""
     # Aux loss logging
     reduce_aux_losses_tracker_across_ranks()
     tracker = parallel_state.get_moe_layer_wise_logging_tracker()
+    load_state_tracker = parallel_state.get_moe_layer_wise_load_state_tracker()
     if writer is not None:
-        aux_losses = {k: v['values'].float() * loss_scale for k, v in tracker.items()}
+        aux_losses = {k: v["values"].float() * loss_scale for k,
+                      v in tracker.items()}
         for name, loss_list in aux_losses.items():
             if total_loss_dict is not None:
                 if name not in total_loss_dict:
@@ -636,8 +725,22 @@ def track_moe_metrics(
                         },
                         iteration,
                     )
+                all_load_state = list(
+                    load_state_tracker["load_state"].values())
+                # print(all_load_state)
+                stacked_load_state = np.stack(all_load_state)
+                avg_load_state = np.mean(stacked_load_state, axis=0)
+                avg_load_state = avg_load_state / np.sum(avg_load_state)
+                wandb_writer.log(
+                    {
+                        f"load_state/expert_{i}": ep_tokens_frac
+                        for i, ep_tokens_frac in enumerate(avg_load_state)
+                    },
+                    iteration,
+                )
 
     clear_aux_losses_tracker()
+    # clear_load_state_tracker()
 
 
 def get_updated_expert_bias(tokens_per_expert, expert_bias, expert_bias_update_rate):
@@ -652,9 +755,15 @@ def get_updated_expert_bias(tokens_per_expert, expert_bias, expert_bias_update_r
         # All Reduce Across TPxCPxDP group
         torch.distributed.all_reduce(
             tokens_per_expert,
-            group=parallel_state.get_tensor_and_data_parallel_group(with_context_parallel=True),
+            group=parallel_state.get_tensor_and_data_parallel_group(
+                with_context_parallel=True
+            ),
         )
-        average_tokens = tokens_per_expert.sum(dim=-1, keepdim=True) / tokens_per_expert.shape[-1]
+        average_tokens = (
+            tokens_per_expert.sum(dim=-1, keepdim=True) /
+            tokens_per_expert.shape[-1]
+        )
         offset = average_tokens - tokens_per_expert
-        updated_expert_bias = expert_bias + torch.sign(offset) * expert_bias_update_rate
+        updated_expert_bias = expert_bias + \
+            torch.sign(offset) * expert_bias_update_rate
         return updated_expert_bias

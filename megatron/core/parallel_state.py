@@ -31,7 +31,7 @@ _DATA_PARALLEL_GROUP_GLOO = None
 # used for fp8 and moe training
 _TENSOR_AND_DATA_PARALLEL_GROUP = None
 
-### Expert-related parallel states
+# Expert-related parallel states
 # Naming convention:
 # _EXPERT prefix in group name means it's used for expert layer in MoE models.
 # _EXPERT_MODEL denotes expert parallelism which splits number of experts across the group.
@@ -54,7 +54,7 @@ _MPU_EXPERT_MODEL_PARALLEL_WORLD_SIZE = None
 _MPU_EXPERT_MODEL_PARALLEL_RANK = None
 _MPU_EXPERT_TENSOR_PARALLEL_WORLD_SIZE = None
 _MPU_EXPERT_TENSOR_PARALLEL_RANK = None
-### End of expert related parallel states
+# End of expert related parallel states
 
 _VIRTUAL_PIPELINE_MODEL_PARALLEL_RANK = None
 _VIRTUAL_PIPELINE_MODEL_PARALLEL_WORLD_SIZE = None
@@ -122,6 +122,9 @@ _GLOBAL_MEMORY_BUFFER = None
 # MOE logging
 _MOE_LAYER_WISE_LOGGING_TRACKER = {}
 
+# MoE Load state
+_MOE_LAYER_WISE_LOAD_STATE_TRACKER = {}
+
 
 def get_nccl_options(pg_name, nccl_comm_cfgs):
     """Set the NCCL process group options.
@@ -134,13 +137,18 @@ def get_nccl_options(pg_name, nccl_comm_cfgs):
     """
     if pg_name in nccl_comm_cfgs:
         nccl_options = torch.distributed.ProcessGroupNCCL.Options()
-        nccl_options.config.cga_cluster_size = nccl_comm_cfgs[pg_name].get('cga_cluster_size', 4)
-        nccl_options.config.max_ctas = nccl_comm_cfgs[pg_name].get('max_ctas', 32)
-        nccl_options.config.min_ctas = nccl_comm_cfgs[pg_name].get('min_ctas', 1)
-        if 'net_name' in nccl_comm_cfgs[pg_name]:
-            nccl_options.config.net_name = nccl_comm_cfgs[pg_name].get('net_name')
+        nccl_options.config.cga_cluster_size = nccl_comm_cfgs[pg_name].get(
+            "cga_cluster_size", 4
+        )
+        nccl_options.config.max_ctas = nccl_comm_cfgs[pg_name].get(
+            "max_ctas", 32)
+        nccl_options.config.min_ctas = nccl_comm_cfgs[pg_name].get(
+            "min_ctas", 1)
+        if "net_name" in nccl_comm_cfgs[pg_name]:
+            nccl_options.config.net_name = nccl_comm_cfgs[pg_name].get(
+                "net_name")
             # verify net_name value
-            if nccl_options.config.net_name.lower() not in ['ib', 'socket']:
+            if nccl_options.config.net_name.lower() not in ["ib", "socket"]:
                 raise RuntimeError(
                     f"net_name ({nccl_options.config.net_name}) is not supported."
                     f"Accepted values: 'IB' or 'socket'."
@@ -160,15 +168,15 @@ def create_group(
 ):
     """Creates a ProcessGroup."""
     kwargs = {
-        'ranks': ranks,
-        'timeout': timeout,
-        'backend': backend,
-        'pg_options': pg_options,
-        'use_local_synchronization': use_local_synchronization,
-        'group_desc': group_desc,
+        "ranks": ranks,
+        "timeout": timeout,
+        "backend": backend,
+        "pg_options": pg_options,
+        "use_local_synchronization": use_local_synchronization,
+        "group_desc": group_desc,
     }
-    if not is_torch_min_version('2.4.0'):
-        kwargs.pop('group_desc')
+    if not is_torch_min_version("2.4.0"):
+        kwargs.pop("group_desc")
         if timeout is None:
             # Old version (e.g. v2.1.2) sets default_pg_timeout as default value to timeout
             # in function signature, then check tiemout value type.
@@ -176,7 +184,7 @@ def create_group(
             # is None, torch will give value according to the backend, then check type.
             # So need to unset timeout here if caller doesn't set value. Otherwise there is
             # type error.
-            kwargs.pop('timeout')
+            kwargs.pop("timeout")
     return torch.distributed.new_group(**kwargs)
 
 
@@ -258,9 +266,10 @@ def generate_masked_orthogonal_rank_groups(
         idx = [(index // d) % s for s, d in zip(shape, stride)]
         # stride is a prefix_product result. And the value of stride[-1]
         # is not used.
-        assert (
-            sum([x * y for x, y in zip(idx, stride[:-1])]) == index
-        ), "idx {} with shape {} mismatch the return idx {}".format(index, shape, idx)
+        assert sum([x * y for x, y in zip(idx, stride[:-1])]) == index, (
+            "idx {} with shape {} mismatch the return idx {}".format(
+                index, shape, idx)
+        )
         return idx
 
     masked_shape = [s for s, m in zip(parallel_size, mask) if m]
@@ -313,13 +322,14 @@ def create_hierarchical_parallel_groups(
         for k in range(group_size // accumulated_group_sizes):
             for j in range(processed_group_sizes):
                 global_sub_ranks = [
-                    ranks[j + i * processed_group_sizes + k * accumulated_group_sizes]
+                    ranks[j + i * processed_group_sizes +
+                          k * accumulated_group_sizes]
                     for i in range(hierarchical_group_size)
                 ]
                 sub_group = create_group(
                     global_sub_ranks,
                     pg_options=pg_options,
-                    group_desc=f'HIERARCHICAL_CONTEXT_PARALLEL_GROUP_L{level}',
+                    group_desc=f"HIERARCHICAL_CONTEXT_PARALLEL_GROUP_L{level}",
                 )
                 if rank in global_sub_ranks:
                     hierarchical_groups.append(sub_group)
@@ -331,12 +341,19 @@ class RankGenerator(object):
     """A class for generating rank groups for different modes of parallelism."""
 
     def __init__(
-        self, tp: int, ep: int, dp: int, pp: int, cp: int, order: str, rank_offset: int = 0
+        self,
+        tp: int,
+        ep: int,
+        dp: int,
+        pp: int,
+        cp: int,
+        order: str,
+        rank_offset: int = 0,
     ) -> None:
-        assert (
-            ep == 1 or cp == 1
-        ), "Both EP and CP > 1 in not allow in one rank generator. \
+        assert ep == 1 or cp == 1, (
+            "Both EP and CP > 1 in not allow in one rank generator. \
             CP is only included in default RankGenerator, and EP only in expert RankGenerator."
+        )
 
         self.tp = tp
         self.ep = ep
@@ -359,16 +376,17 @@ class RankGenerator(object):
         for name in self.name_to_size.keys():
             if name not in order and self.name_to_size[name] != 1:
                 raise RuntimeError(
-                    f"The size of ({name}) is ({self.name_to_size[name]}), but you haven't"
+                    f"The size of ({name}) is ({
+                        self.name_to_size[name]}), but you haven't"
                     f"specified the order ({self.order})."
                 )
             elif name not in order:
-                order = order + '-' + name
+                order = order + "-" + name
 
         self.order = order
         self.ordered_size = []
 
-        for token in order.split('-'):
+        for token in order.split("-"):
             self.ordered_size.append(self.name_to_size[token])
 
     def get_mask(self, order: str, token: str):
@@ -379,8 +397,8 @@ class RankGenerator(object):
             token (str): The specific parallelism types to include in the mask,
                          separated by hyphens (e.g., 'tp-dp').
         """
-        ordered_token = order.split('-')
-        token_list = token.split('-')
+        ordered_token = order.split("-")
+        token_list = token.split("-")
         mask = [False] * len(ordered_token)
         for t in token_list:
             mask[ordered_token.index(t)] = True
@@ -397,7 +415,9 @@ class RankGenerator(object):
                 the TP_DP group, the token should be 'tp-dp'.
         """
         mask = self.get_mask(self.order, token)
-        ranks = generate_masked_orthogonal_rank_groups(self.world_size, self.ordered_size, mask)
+        ranks = generate_masked_orthogonal_rank_groups(
+            self.world_size, self.ordered_size, mask
+        )
         if self.rank_offset > 0:
             for rank_group in ranks:
                 for i in range(len(rank_group)):
@@ -412,7 +432,10 @@ def default_embedding_ranks(pp_ranks, split_rank=None):
     We also support the deprecated split rank argument for backwards compatibility."""
     if len(pp_ranks) == 1:
         return [pp_ranks[0]]
-    elif split_rank is not None and pp_ranks[split_rank] not in (pp_ranks[0], pp_ranks[-1]):
+    elif split_rank is not None and pp_ranks[split_rank] not in (
+        pp_ranks[0],
+        pp_ranks[-1],
+    ):
         return [pp_ranks[0], pp_ranks[split_rank], pp_ranks[-1]]
     else:
         return [pp_ranks[0], pp_ranks[-1]]
@@ -446,8 +469,12 @@ def initialize_model_parallel(
     order: str = "tp-cp-ep-dp-pp",
     encoder_tensor_model_parallel_size: int = 0,
     encoder_pipeline_model_parallel_size: Optional[int] = 0,
-    get_embedding_ranks: Optional[Callable[[List[int], Optional[int]], List[int]]] = None,
-    get_position_embedding_ranks: Optional[Callable[[List[int], Optional[int]], List[int]]] = None,
+    get_embedding_ranks: Optional[
+        Callable[[List[int], Optional[int]], List[int]]
+    ] = None,
+    get_position_embedding_ranks: Optional[
+        Callable[[List[int], Optional[int]], List[int]]
+    ] = None,
 ) -> None:
     # pylint: disable=line-too-long
     """Initialize model data parallel groups.
@@ -586,7 +613,10 @@ def initialize_model_parallel(
     if encoder_pipeline_model_parallel_size is None:
         encoder_pipeline_model_parallel_size = 0
 
-    if encoder_tensor_model_parallel_size == 0 and encoder_pipeline_model_parallel_size > 0:
+    if (
+        encoder_tensor_model_parallel_size == 0
+        and encoder_pipeline_model_parallel_size > 0
+    ):
         encoder_tensor_model_parallel_size = tensor_model_parallel_size
 
     if get_embedding_ranks is None:
@@ -596,7 +626,8 @@ def initialize_model_parallel(
 
     if get_position_embedding_ranks is None:
         get_position_embedding_ranks = partial(
-            default_position_embedding_ranks, split_rank=pipeline_model_parallel_split_rank
+            default_position_embedding_ranks,
+            split_rank=pipeline_model_parallel_split_rank,
         )
 
     if encoder_pipeline_model_parallel_size > 0:
@@ -608,9 +639,9 @@ def initialize_model_parallel(
     world_size: int = torch.distributed.get_world_size()
 
     if encoder_tensor_model_parallel_size > 0:
-        assert (
-            encoder_tensor_model_parallel_size <= tensor_model_parallel_size
-        ), "We do not support encoders with more TP than the decoder."
+        assert encoder_tensor_model_parallel_size <= tensor_model_parallel_size, (
+            "We do not support encoders with more TP than the decoder."
+        )
 
     encoder_model_size = (
         encoder_tensor_model_parallel_size
@@ -618,21 +649,25 @@ def initialize_model_parallel(
         * context_parallel_size
     )
     decoder_model_size = (
-        tensor_model_parallel_size * pipeline_model_parallel_size * context_parallel_size
+        tensor_model_parallel_size
+        * pipeline_model_parallel_size
+        * context_parallel_size
     )
     total_model_size = encoder_model_size + decoder_model_size
 
     if world_size % total_model_size != 0:
-        raise RuntimeError(f"world_size ({world_size}) is not divisible by {total_model_size}")
+        raise RuntimeError(
+            f"world_size ({world_size}) is not divisible by {total_model_size}"
+        )
 
     data_parallel_size: int = world_size // total_model_size
 
     encoder_world_size = encoder_model_size * data_parallel_size
     decoder_world_size = decoder_model_size * data_parallel_size
 
-    assert (
-        encoder_world_size + decoder_world_size == world_size
-    ), f"{encoder_world_size=} + {decoder_world_size=} != {world_size=}"
+    assert encoder_world_size + decoder_world_size == world_size, (
+        f"{encoder_world_size=} + {decoder_world_size=} != {world_size=}"
+    )
 
     if virtual_pipeline_model_parallel_size is not None:
         if not pipeline_model_parallel_size > 1:
@@ -642,7 +677,9 @@ def initialize_model_parallel(
         global _VIRTUAL_PIPELINE_MODEL_PARALLEL_RANK
         global _VIRTUAL_PIPELINE_MODEL_PARALLEL_WORLD_SIZE
         _VIRTUAL_PIPELINE_MODEL_PARALLEL_RANK = 0
-        _VIRTUAL_PIPELINE_MODEL_PARALLEL_WORLD_SIZE = virtual_pipeline_model_parallel_size
+        _VIRTUAL_PIPELINE_MODEL_PARALLEL_WORLD_SIZE = (
+            virtual_pipeline_model_parallel_size
+        )
 
     if pipeline_model_parallel_split_rank is not None:
         global _PIPELINE_MODEL_PARALLEL_SPLIT_RANK
@@ -690,12 +727,17 @@ def initialize_model_parallel(
     if expert_tensor_parallel_size is None:
         expert_tensor_parallel_size = tensor_model_parallel_size
     expert_tensor_model_pipeline_parallel_size = (
-        expert_tensor_parallel_size * expert_model_parallel_size * pipeline_model_parallel_size
+        expert_tensor_parallel_size
+        * expert_model_parallel_size
+        * pipeline_model_parallel_size
     )
-    expert_data_parallel_size = decoder_world_size // expert_tensor_model_pipeline_parallel_size
+    expert_data_parallel_size = (
+        decoder_world_size // expert_tensor_model_pipeline_parallel_size
+    )
     if decoder_world_size % expert_tensor_model_pipeline_parallel_size != 0:
         raise RuntimeError(
-            f"decoder world_size ({decoder_world_size}) is not divisible by expert_tensor_model_pipeline_parallel size ({expert_tensor_model_pipeline_parallel_size})"
+            f"decoder world_size ({decoder_world_size}) is not divisible by expert_tensor_model_pipeline_parallel size ({
+                expert_tensor_model_pipeline_parallel_size})"
         )
 
     # TODO: support expert specific ordering
@@ -713,12 +755,16 @@ def initialize_model_parallel(
         order.endswith("pp")
         or pipeline_model_parallel_size == 1
         or expert_data_parallel_size == data_parallel_size
-    ), "When not using pp-last rank ordering, the data parallel size of the attention and moe layers must be the same"
+    ), (
+        "When not using pp-last rank ordering, the data parallel size of the attention and moe layers must be the same"
+    )
 
-    assert decoder_rank_generator.get_ranks("pp") == expert_decoder_rank_generator.get_ranks(
+    assert decoder_rank_generator.get_ranks(
         "pp"
-    ), f"Pipeline parallel groups are expected to be the same for Non-Expert and Expert part, \
+    ) == expert_decoder_rank_generator.get_ranks("pp"), (
+        f"Pipeline parallel groups are expected to be the same for Non-Expert and Expert part, \
     but got {decoder_rank_generator.get_ranks('pp')} and {expert_decoder_rank_generator.get_ranks('pp')}"
+    )
 
     def generator_wrapper(group_type, is_expert=False, **kwargs):
         """The `RankGenerator` class produces a hyper-rectangle for a given set of
@@ -727,7 +773,8 @@ def initialize_model_parallel(
         classes to construct the parallelism for each module separately, and we then have
         to stitch them together for the right groups. For now, this means pp and tp-pp."""
         if is_expert:
-            d_ranks = expert_decoder_rank_generator.get_ranks(group_type, **kwargs)
+            d_ranks = expert_decoder_rank_generator.get_ranks(
+                group_type, **kwargs)
         else:
             d_ranks = decoder_rank_generator.get_ranks(group_type, **kwargs)
 
@@ -736,12 +783,12 @@ def initialize_model_parallel(
                 yield x
             return
         e_ranks = encoder_rank_generator.get_ranks(group_type, **kwargs)
-        if group_type == 'pp':
+        if group_type == "pp":
             # Map 1 encoder tp rank to several decoder tp ranks, because
             # these won't be the same size.
             for x, y in zip(cycle(e_ranks), d_ranks):
                 yield x + y
-        elif group_type == 'tp-pp':
+        elif group_type == "tp-pp":
             # For this group, we can just return the concatenated
             # groups together, because their sizes are the same.
             assert len(e_ranks) == len(d_ranks)
@@ -765,17 +812,20 @@ def initialize_model_parallel(
     global _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP
     global _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_GLOO
     global _INTER_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP
-    assert _DATA_PARALLEL_GROUP is None, 'data parallel group is already initialized'
+    assert _DATA_PARALLEL_GROUP is None, "data parallel group is already initialized"
 
-    for ranks in generator_wrapper('dp'):
+    for ranks in generator_wrapper("dp"):
         group = create_group(
             ranks,
             timeout=timeout,
-            pg_options=get_nccl_options('dp', nccl_comm_cfgs),
-            group_desc='DATA_PARALLEL_GROUP',
+            pg_options=get_nccl_options("dp", nccl_comm_cfgs),
+            group_desc="DATA_PARALLEL_GROUP",
         )
         group_gloo = create_group(
-            ranks, timeout=timeout, backend="gloo", group_desc='DATA_PARALLEL_GROUP_GLOO'
+            ranks,
+            timeout=timeout,
+            backend="gloo",
+            group_desc="DATA_PARALLEL_GROUP_GLOO",
         )
         if rank in ranks:
             _DATA_PARALLEL_GROUP = group
@@ -785,24 +835,24 @@ def initialize_model_parallel(
     assert (
         data_parallel_size * context_parallel_size
     ) % num_distributed_optimizer_instances == 0, (
-        'Data parallel size should be divisible by partial DistOpt shard factor'
+        "Data parallel size should be divisible by partial DistOpt shard factor"
     )
     intra_partial_data_parallel_size = (
         data_parallel_size * context_parallel_size
     ) // num_distributed_optimizer_instances
 
-    for ranks_with_cp in generator_wrapper('dp-cp'):
+    for ranks_with_cp in generator_wrapper("dp-cp"):
         group_with_cp = create_group(
             ranks_with_cp,
             timeout=timeout,
-            pg_options=get_nccl_options('dp_cp', nccl_comm_cfgs),
-            group_desc='DATA_PARALLEL_GROUP_WITH_CP',
+            pg_options=get_nccl_options("dp_cp", nccl_comm_cfgs),
+            group_desc="DATA_PARALLEL_GROUP_WITH_CP",
         )
         group_with_cp_gloo = create_group(
             ranks_with_cp,
             timeout=timeout,
             backend="gloo",
-            group_desc='DATA_PARALLEL_GROUP_WITH_CP_GLOO',
+            group_desc="DATA_PARALLEL_GROUP_WITH_CP_GLOO",
         )
 
         if rank in ranks_with_cp:
@@ -815,7 +865,7 @@ def initialize_model_parallel(
             # Another for inter-partial DP domain
             for i in range(num_distributed_optimizer_instances):
                 intra_partial_data_parallel_ranks_with_cp = ranks_with_cp[
-                    (i * intra_partial_data_parallel_size) : (
+                    (i * intra_partial_data_parallel_size): (
                         (i + 1) * intra_partial_data_parallel_size
                     )
                 ]
@@ -823,14 +873,14 @@ def initialize_model_parallel(
                 intra_partial_data_parallel_group_with_cp = create_group(
                     intra_partial_data_parallel_ranks_with_cp,
                     timeout=timeout,
-                    pg_options=get_nccl_options('intra_dp_cp', nccl_comm_cfgs),
-                    group_desc='INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP',
+                    pg_options=get_nccl_options("intra_dp_cp", nccl_comm_cfgs),
+                    group_desc="INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP",
                 )
                 intra_partial_data_parallel_group_with_cp_gloo = create_group(
                     intra_partial_data_parallel_ranks_with_cp,
                     timeout=timeout,
                     backend="gloo",
-                    group_desc='INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_GLOO',
+                    group_desc="INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_GLOO",
                 )
 
                 if rank in intra_partial_data_parallel_ranks_with_cp:
@@ -849,8 +899,8 @@ def initialize_model_parallel(
                 inter_partial_data_parallel_group_with_cp = create_group(
                     inter_partial_data_parallel_ranks_with_cp,
                     timeout=timeout,
-                    pg_options=get_nccl_options('inter_dp_cp', nccl_comm_cfgs),
-                    group_desc='INTER_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP',
+                    pg_options=get_nccl_options("inter_dp_cp", nccl_comm_cfgs),
+                    group_desc="INTER_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP",
                 )
 
                 if rank in inter_partial_data_parallel_ranks_with_cp:
@@ -859,7 +909,9 @@ def initialize_model_parallel(
                     )
         else:
             _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP = _DATA_PARALLEL_GROUP_WITH_CP
-            _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_GLOO = _DATA_PARALLEL_GROUP_WITH_CP_GLOO
+            _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_GLOO = (
+                _DATA_PARALLEL_GROUP_WITH_CP_GLOO
+            )
 
     # Apply SHARP to DP process groups
     if use_sharp:
@@ -884,37 +936,41 @@ def initialize_model_parallel(
     # Build the context-parallel groups.
     global _CONTEXT_PARALLEL_GROUP
     global _CONTEXT_PARALLEL_GLOBAL_RANKS
-    assert _CONTEXT_PARALLEL_GROUP is None, 'context parallel group is already initialized'
-    for ranks in generator_wrapper('cp'):
+    assert _CONTEXT_PARALLEL_GROUP is None, (
+        "context parallel group is already initialized"
+    )
+    for ranks in generator_wrapper("cp"):
         group = create_group(
             ranks,
             timeout=timeout,
-            pg_options=get_nccl_options('cp', nccl_comm_cfgs),
-            group_desc='CONTEXT_PARALLEL_GROUP',
+            pg_options=get_nccl_options("cp", nccl_comm_cfgs),
+            group_desc="CONTEXT_PARALLEL_GROUP",
         )
         if rank in ranks:
             _CONTEXT_PARALLEL_GROUP = group
             _CONTEXT_PARALLEL_GLOBAL_RANKS = ranks
         if hierarchical_context_parallel_sizes:
             global _HIERARCHICAL_CONTEXT_PARALLEL_GROUPS
-            _HIERARCHICAL_CONTEXT_PARALLEL_GROUPS += create_hierarchical_parallel_groups(
-                rank,
-                ranks,
-                context_parallel_size,
-                hierarchical_context_parallel_sizes,
-                get_nccl_options('hcp', nccl_comm_cfgs),
+            _HIERARCHICAL_CONTEXT_PARALLEL_GROUPS += (
+                create_hierarchical_parallel_groups(
+                    rank,
+                    ranks,
+                    context_parallel_size,
+                    hierarchical_context_parallel_sizes,
+                    get_nccl_options("hcp", nccl_comm_cfgs),
+                )
             )
 
     # Build the model-parallel groups.
     global _MODEL_PARALLEL_GROUP
     global _MODEL_PARALLEL_GLOBAL_RANKS
-    assert _MODEL_PARALLEL_GROUP is None, 'model parallel group is already initialized'
-    for ranks in generator_wrapper('tp-pp'):
+    assert _MODEL_PARALLEL_GROUP is None, "model parallel group is already initialized"
+    for ranks in generator_wrapper("tp-pp"):
         group = create_group(
             ranks,
             timeout=timeout,
-            pg_options=get_nccl_options('mp', nccl_comm_cfgs),
-            group_desc='MODEL_PARALLEL_GROUP',
+            pg_options=get_nccl_options("mp", nccl_comm_cfgs),
+            group_desc="MODEL_PARALLEL_GROUP",
         )
         if rank in ranks:
             _MODEL_PARALLEL_GROUP = group
@@ -923,15 +979,15 @@ def initialize_model_parallel(
     # Build the tensor model-parallel groups.
     global _TENSOR_MODEL_PARALLEL_GROUP
     global _TENSOR_MODEL_PARALLEL_GLOBAL_RANKS
-    assert (
-        _TENSOR_MODEL_PARALLEL_GROUP is None
-    ), 'tensor model parallel group is already initialized'
-    for ranks in generator_wrapper('tp'):
+    assert _TENSOR_MODEL_PARALLEL_GROUP is None, (
+        "tensor model parallel group is already initialized"
+    )
+    for ranks in generator_wrapper("tp"):
         group = create_group(
             ranks,
             timeout=timeout,
-            pg_options=get_nccl_options('tp', nccl_comm_cfgs),
-            group_desc='TENSOR_MODEL_PARALLEL_GROUP',
+            pg_options=get_nccl_options("tp", nccl_comm_cfgs),
+            group_desc="TENSOR_MODEL_PARALLEL_GROUP",
         )
         if rank in ranks:
             _TENSOR_MODEL_PARALLEL_GROUP = group
@@ -941,16 +997,18 @@ def initialize_model_parallel(
     # (first and last rank in each pipeline model-parallel group).
     global _PIPELINE_MODEL_PARALLEL_GROUP
     global _PIPELINE_GLOBAL_RANKS
-    assert (
-        _PIPELINE_MODEL_PARALLEL_GROUP is None
-    ), 'pipeline model parallel group is already initialized'
+    assert _PIPELINE_MODEL_PARALLEL_GROUP is None, (
+        "pipeline model parallel group is already initialized"
+    )
     global _EMBEDDING_GROUP
     global _EMBEDDING_GLOBAL_RANKS
-    assert _EMBEDDING_GROUP is None, 'embedding group is already initialized'
+    assert _EMBEDDING_GROUP is None, "embedding group is already initialized"
     global _POSITION_EMBEDDING_GROUP
     global _POSITION_EMBEDDING_GLOBAL_RANKS
-    assert _POSITION_EMBEDDING_GROUP is None, 'position embedding group is already initialized'
-    if pipeline_model_parallel_comm_backend == 'ucc':
+    assert _POSITION_EMBEDDING_GROUP is None, (
+        "position embedding group is already initialized"
+    )
+    if pipeline_model_parallel_comm_backend == "ucc":
         # The UCC backend provides two key benefits:
         # 1) Achieves better bandwidth utilization than NCCL when using InfiniBand links.
         # 2) Does not use GPU SM resources (Zero-SM), mitigating performance interference
@@ -963,13 +1021,13 @@ def initialize_model_parallel(
         # 2) When the critical-path pipeline stage has substantial PP-communication overlap.
         #    - E.g., Uneven pipeline parallelism.
         #    - It may provide better performance due to zero SM resource usage.
-        if 'CUDA_DEVICE_MAX_CONNECTIONS' in os.environ:
+        if "CUDA_DEVICE_MAX_CONNECTIONS" in os.environ:
             # UCC backend requires CUDA_DEVICE_MAX_CONNECTIONS variable to be larger than 1,
             # to gurantee the overlapped UCC communications. If this environment variable is set to 1,
             # all the UCC communication will be serialized.
-            assert (
-                os.environ['CUDA_DEVICE_MAX_CONNECTIONS'] is not '1'
-            ), "UCC-backend requires CUDA_DEVICE_MAX_CONNECTIONS > 1"
+            assert os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] is not "1", (
+                "UCC-backend requires CUDA_DEVICE_MAX_CONNECTIONS > 1"
+            )
 
         # Setting up required environment variables for ucc backend
         #
@@ -984,41 +1042,43 @@ def initialize_model_parallel(
         # "UCC_CL_BASIC_TLS" controls which Transport Layers are used by
         # the Basic Collective libraray
 
-        os.environ['TORCH_UCC_BLOCKING_WAIT'] = (
-            os.environ['TORCH_UCC_BLOCKING_WAIT']
+        os.environ["TORCH_UCC_BLOCKING_WAIT"] = (
+            os.environ["TORCH_UCC_BLOCKING_WAIT"]
             if "TORCH_UCC_BLOCKING_WAIT" in os.environ
-            else 'none'
+            else "none"
         )
-        os.environ['UCC_EC_CUDA_STREAM_TASK_MODE'] = (
-            os.environ['UCC_EC_CUDA_STREAM_TASK_MODE']
+        os.environ["UCC_EC_CUDA_STREAM_TASK_MODE"] = (
+            os.environ["UCC_EC_CUDA_STREAM_TASK_MODE"]
             if "UCC_EC_CUDA_STREAM_TASK_MODE" in os.environ
-            else 'driver'
+            else "driver"
         )
-        os.environ['UCX_TLS'] = (
-            os.environ['UCX_TLS'] if "UCX_TLS" in os.environ else 'ib,cuda_copy'
+        os.environ["UCX_TLS"] = (
+            os.environ["UCX_TLS"] if "UCX_TLS" in os.environ else "ib,cuda_copy"
         )  # cuda_ipc (i.e., NVLink-enablement) will be later supported
-        os.environ['NSYS_UCP_COMM_PARAMS'] = '1'
-        os.environ['UCX_RNDV_THRESH'] = '0'
-        os.environ['UCX_NET_DEVICES'] = 'all'
-        os.environ['UCC_CL_BASIC_TLS'] = '^sharp,nccl'
+        os.environ["NSYS_UCP_COMM_PARAMS"] = "1"
+        os.environ["UCX_RNDV_THRESH"] = "0"
+        os.environ["UCX_NET_DEVICES"] = "all"
+        os.environ["UCC_CL_BASIC_TLS"] = "^sharp,nccl"
 
-    for ranks in generator_wrapper('pp'):
+    for ranks in generator_wrapper("pp"):
         group = create_group(
             ranks,
             timeout=timeout,
             backend=pipeline_model_parallel_comm_backend,
             pg_options=(
                 None
-                if pipeline_model_parallel_comm_backend == 'ucc'
-                else get_nccl_options('pp', nccl_comm_cfgs)
+                if pipeline_model_parallel_comm_backend == "ucc"
+                else get_nccl_options("pp", nccl_comm_cfgs)
             ),
-            group_desc='PIPELINE_MODEL_PARALLEL_GROUP',
+            group_desc="PIPELINE_MODEL_PARALLEL_GROUP",
         )
         assert (
             pipeline_model_parallel_comm_backend == None
-            or pipeline_model_parallel_comm_backend == 'nccl'
-            or pipeline_model_parallel_comm_backend == 'ucc'
-        ), f'"{pipeline_model_parallel_comm_backend}" backend for PP communication is currently not supported'
+            or pipeline_model_parallel_comm_backend == "nccl"
+            or pipeline_model_parallel_comm_backend == "ucc"
+        ), (
+            f'"{pipeline_model_parallel_comm_backend}" backend for PP communication is currently not supported'
+        )
 
         if rank in ranks:
             if _PIPELINE_MODEL_PARALLEL_GROUP is None:
@@ -1028,15 +1088,16 @@ def initialize_model_parallel(
                 _PIPELINE_MODEL_PARALLEL_GROUP.append(group)
                 _PIPELINE_GLOBAL_RANKS.append(ranks)
             else:
-                _PIPELINE_MODEL_PARALLEL_GROUP = [_PIPELINE_MODEL_PARALLEL_GROUP, group]
+                _PIPELINE_MODEL_PARALLEL_GROUP = [
+                    _PIPELINE_MODEL_PARALLEL_GROUP, group]
                 _PIPELINE_GLOBAL_RANKS = [_PIPELINE_GLOBAL_RANKS, ranks]
 
         embedding_ranks = get_embedding_ranks(ranks)
         group = create_group(
             embedding_ranks,
             timeout=timeout,
-            pg_options=get_nccl_options('embd', nccl_comm_cfgs),
-            group_desc='EMBEDDING_GROUP',
+            pg_options=get_nccl_options("embd", nccl_comm_cfgs),
+            group_desc="EMBEDDING_GROUP",
         )
         if rank in embedding_ranks:
             _EMBEDDING_GROUP = group
@@ -1046,8 +1107,8 @@ def initialize_model_parallel(
         group = create_group(
             position_embedding_ranks,
             timeout=timeout,
-            pg_options=get_nccl_options('pos_embd', nccl_comm_cfgs),
-            group_desc='POSITION_EMBEDDING_GROUP',
+            pg_options=get_nccl_options("pos_embd", nccl_comm_cfgs),
+            group_desc="POSITION_EMBEDDING_GROUP",
         )
         if rank in position_embedding_ranks:
             _POSITION_EMBEDDING_GROUP = group
@@ -1056,120 +1117,126 @@ def initialize_model_parallel(
     # Build the tensor + data parallel groups.
     global _TENSOR_AND_DATA_PARALLEL_GROUP
     global _TENSOR_AND_DATA_PARALLEL_GROUP_WITH_CP
-    assert (
-        _TENSOR_AND_DATA_PARALLEL_GROUP is None
-    ), 'Tensor + data parallel group is already initialized'
-    for ranks in generator_wrapper('tp-dp-cp'):
+    assert _TENSOR_AND_DATA_PARALLEL_GROUP is None, (
+        "Tensor + data parallel group is already initialized"
+    )
+    for ranks in generator_wrapper("tp-dp-cp"):
         group = create_group(
             ranks,
             timeout=timeout,
-            pg_options=get_nccl_options('tp_dp_cp', nccl_comm_cfgs),
-            group_desc='TENSOR_AND_DATA_PARALLEL_GROUP_WITH_CP',
+            pg_options=get_nccl_options("tp_dp_cp", nccl_comm_cfgs),
+            group_desc="TENSOR_AND_DATA_PARALLEL_GROUP_WITH_CP",
         )
         if rank in ranks:
             _TENSOR_AND_DATA_PARALLEL_GROUP_WITH_CP = group
-    for ranks in generator_wrapper('tp-dp'):
+    for ranks in generator_wrapper("tp-dp"):
         group = create_group(
             ranks,
             timeout=timeout,
-            pg_options=get_nccl_options('tp_dp', nccl_comm_cfgs),
-            group_desc='TENSOR_AND_DATA_PARALLEL_GROUP',
+            pg_options=get_nccl_options("tp_dp", nccl_comm_cfgs),
+            group_desc="TENSOR_AND_DATA_PARALLEL_GROUP",
         )
         if rank in ranks:
             _TENSOR_AND_DATA_PARALLEL_GROUP = group
 
     global _TENSOR_AND_CONTEXT_PARALLEL_GROUP
-    assert (
-        _TENSOR_AND_CONTEXT_PARALLEL_GROUP is None
-    ), 'Tensor + context parallel group is already initialized'
-    for ranks in generator_wrapper('tp-cp'):
+    assert _TENSOR_AND_CONTEXT_PARALLEL_GROUP is None, (
+        "Tensor + context parallel group is already initialized"
+    )
+    for ranks in generator_wrapper("tp-cp"):
         group = create_group(
             ranks,
             timeout=timeout,
-            pg_options=get_nccl_options('tp_cp', nccl_comm_cfgs),
-            group_desc='TENSOR_AND_CONTEXT_PARALLEL_GROUP',
+            pg_options=get_nccl_options("tp_cp", nccl_comm_cfgs),
+            group_desc="TENSOR_AND_CONTEXT_PARALLEL_GROUP",
         )
         if rank in ranks:
             _TENSOR_AND_CONTEXT_PARALLEL_GROUP = group
 
-    ### Expert-related parallel groups initialization
+    # Expert-related parallel groups initialization
     # Build the expert model parallel group
     global _EXPERT_MODEL_PARALLEL_GROUP
-    assert _EXPERT_MODEL_PARALLEL_GROUP is None, 'Expert parallel group is already initialized'
-    for ranks in generator_wrapper('ep', is_expert=True):
+    assert _EXPERT_MODEL_PARALLEL_GROUP is None, (
+        "Expert parallel group is already initialized"
+    )
+    for ranks in generator_wrapper("ep", is_expert=True):
         group = create_group(
             ranks,
-            pg_options=get_nccl_options('ep', nccl_comm_cfgs),
-            group_desc='EXPERT_MODEL_PARALLEL_GROUP',
+            pg_options=get_nccl_options("ep", nccl_comm_cfgs),
+            group_desc="EXPERT_MODEL_PARALLEL_GROUP",
         )
         if rank in ranks:
             _EXPERT_MODEL_PARALLEL_GROUP = group
 
     # Build the expert tensor parallel group
     global _EXPERT_TENSOR_PARALLEL_GROUP
-    assert (
-        _EXPERT_TENSOR_PARALLEL_GROUP is None
-    ), 'Expert tensor model parallel group is already initialized'
-    for ranks in generator_wrapper('tp', is_expert=True):
+    assert _EXPERT_TENSOR_PARALLEL_GROUP is None, (
+        "Expert tensor model parallel group is already initialized"
+    )
+    for ranks in generator_wrapper("tp", is_expert=True):
         group = create_group(
             ranks,
             timeout=timeout,
-            pg_options=get_nccl_options('ep_tp', nccl_comm_cfgs),
-            group_desc='EXPERT_TENSOR_PARALLEL_GROUP',
+            pg_options=get_nccl_options("ep_tp", nccl_comm_cfgs),
+            group_desc="EXPERT_TENSOR_PARALLEL_GROUP",
         )
         if rank in ranks:
             _EXPERT_TENSOR_PARALLEL_GROUP = group
 
     # Build the tensor + expert parallel groups
     global _EXPERT_TENSOR_AND_MODEL_PARALLEL_GROUP
-    assert (
-        _EXPERT_TENSOR_AND_MODEL_PARALLEL_GROUP is None
-    ), 'Expert tensor + model parallel group is already initialized'
-    for ranks in generator_wrapper('tp-ep', is_expert=True):
+    assert _EXPERT_TENSOR_AND_MODEL_PARALLEL_GROUP is None, (
+        "Expert tensor + model parallel group is already initialized"
+    )
+    for ranks in generator_wrapper("tp-ep", is_expert=True):
         group = create_group(
             ranks,
             timeout=timeout,
-            pg_options=get_nccl_options('tp_ep_mp', nccl_comm_cfgs),
-            group_desc='EXPERT_TENSOR_AND_MODEL_PARALLEL_GROUP',
+            pg_options=get_nccl_options("tp_ep_mp", nccl_comm_cfgs),
+            group_desc="EXPERT_TENSOR_AND_MODEL_PARALLEL_GROUP",
         )
         if rank in ranks:
             _EXPERT_TENSOR_AND_MODEL_PARALLEL_GROUP = group
 
     # Build the expert+tensor+pipeline parallel groups
     global _EXPERT_TENSOR_MODEL_PIPELINE_PARALLEL_GROUP
-    assert (
-        _EXPERT_TENSOR_MODEL_PIPELINE_PARALLEL_GROUP is None
-    ), 'The expert_tensor_model_pipeline parallel group is already initialized'
-    for ranks in generator_wrapper('tp-ep-pp', is_expert=True):
+    assert _EXPERT_TENSOR_MODEL_PIPELINE_PARALLEL_GROUP is None, (
+        "The expert_tensor_model_pipeline parallel group is already initialized"
+    )
+    for ranks in generator_wrapper("tp-ep-pp", is_expert=True):
         group = create_group(
             ranks,
             timeout=timeout,
-            pg_options=get_nccl_options('tp_ep_pp', nccl_comm_cfgs),
-            group_desc='EXPERT_TENSOR_MODEL_PIPELINE_PARALLEL_GROUP',
+            pg_options=get_nccl_options("tp_ep_pp", nccl_comm_cfgs),
+            group_desc="EXPERT_TENSOR_MODEL_PIPELINE_PARALLEL_GROUP",
         )
         if rank in ranks:
             _EXPERT_TENSOR_MODEL_PIPELINE_PARALLEL_GROUP = group
 
     # Build the expert data parallel group
     global _EXPERT_DATA_PARALLEL_GROUP
-    assert _EXPERT_DATA_PARALLEL_GROUP is None, 'Expert data group is already initialized'
+    assert _EXPERT_DATA_PARALLEL_GROUP is None, (
+        "Expert data group is already initialized"
+    )
     global _EXPERT_DATA_PARALLEL_GROUP_GLOO
-    assert _EXPERT_DATA_PARALLEL_GROUP_GLOO is None, 'Expert data group-gloo is already initialized'
+    assert _EXPERT_DATA_PARALLEL_GROUP_GLOO is None, (
+        "Expert data group-gloo is already initialized"
+    )
 
-    for ranks in generator_wrapper('dp', is_expert=True):
+    for ranks in generator_wrapper("dp", is_expert=True):
         group = create_group(
             ranks,
             timeout=timeout,
-            pg_options=get_nccl_options('ep_dp', nccl_comm_cfgs),
-            group_desc='EXPERT_DATA_PARALLEL_GROUP',
+            pg_options=get_nccl_options("ep_dp", nccl_comm_cfgs),
+            group_desc="EXPERT_DATA_PARALLEL_GROUP",
         )
         group_gloo = create_group(
-            ranks, backend="gloo", group_desc='EXPERT_DATA_PARALLEL_GROUP_GLOO'
+            ranks, backend="gloo", group_desc="EXPERT_DATA_PARALLEL_GROUP_GLOO"
         )
         if rank in ranks:
             _EXPERT_DATA_PARALLEL_GROUP = group
             _EXPERT_DATA_PARALLEL_GROUP_GLOO = group_gloo
-    ### End of expert related parallel groups initialization
+    # End of expert related parallel groups initialization
 
     # Initialize global memory buffer
     # This isn't really "parallel state" but there isn't another good place to
@@ -1189,7 +1256,9 @@ def is_unitialized() -> bool:
     Deprecated. Use is_initialized instead.
 
     """
-    warnings.warn("is_unitialized is deprecated, use is_initialized instead", DeprecationWarning)
+    warnings.warn(
+        "is_unitialized is deprecated, use is_initialized instead", DeprecationWarning
+    )
     return not is_initialized()
 
 
@@ -1206,24 +1275,24 @@ def model_parallel_is_initialized():
 
 def get_model_parallel_group():
     """Get the model-parallel group the caller rank belongs to."""
-    assert _MODEL_PARALLEL_GROUP is not None, 'model parallel group is not initialized'
+    assert _MODEL_PARALLEL_GROUP is not None, "model parallel group is not initialized"
     return _MODEL_PARALLEL_GROUP
 
 
 def get_tensor_model_parallel_group(check_initialized=True):
     """Get the tensor-model-parallel group the caller rank belongs to."""
     if check_initialized:
-        assert (
-            _TENSOR_MODEL_PARALLEL_GROUP is not None
-        ), 'tensor model parallel group is not initialized'
+        assert _TENSOR_MODEL_PARALLEL_GROUP is not None, (
+            "tensor model parallel group is not initialized"
+        )
     return _TENSOR_MODEL_PARALLEL_GROUP
 
 
 def get_pipeline_model_parallel_group():
     """Get the pipeline-model-parallel group the caller rank belongs to."""
-    assert (
-        _PIPELINE_MODEL_PARALLEL_GROUP is not None
-    ), 'pipeline_model parallel group is not initialized'
+    assert _PIPELINE_MODEL_PARALLEL_GROUP is not None, (
+        "pipeline_model parallel group is not initialized"
+    )
     return _PIPELINE_MODEL_PARALLEL_GROUP
 
 
@@ -1231,59 +1300,71 @@ def get_data_parallel_group(with_context_parallel=False, partial_data_parallel=F
     """Get the data-parallel group the caller rank belongs to."""
     if with_context_parallel:
         if partial_data_parallel:
-            assert (
-                _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP is not None
-            ), 'Intra partial data parallel group is not initialized'
+            assert _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP is not None, (
+                "Intra partial data parallel group is not initialized"
+            )
             return _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP
-        assert (
-            _DATA_PARALLEL_GROUP_WITH_CP is not None
-        ), 'data parallel group with context parallel combined is not initialized'
+        assert _DATA_PARALLEL_GROUP_WITH_CP is not None, (
+            "data parallel group with context parallel combined is not initialized"
+        )
         return _DATA_PARALLEL_GROUP_WITH_CP
     else:
-        assert _DATA_PARALLEL_GROUP is not None, 'data parallel group is not initialized'
-        assert partial_data_parallel == False, 'Partial DP for Optimizer needs to include CP'
+        assert _DATA_PARALLEL_GROUP is not None, (
+            "data parallel group is not initialized"
+        )
+        assert partial_data_parallel == False, (
+            "Partial DP for Optimizer needs to include CP"
+        )
         return _DATA_PARALLEL_GROUP
 
 
-def get_data_parallel_group_gloo(with_context_parallel=False, partial_data_parallel=False):
+def get_data_parallel_group_gloo(
+    with_context_parallel=False, partial_data_parallel=False
+):
     """Get the Gloo data-parallel group the caller rank belongs to."""
     if with_context_parallel:
         if partial_data_parallel:
-            assert (
-                _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_GLOO is not None
-            ), 'Intra partial data parallel group is not initialized'
+            assert _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_GLOO is not None, (
+                "Intra partial data parallel group is not initialized"
+            )
             return _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_GLOO
-        assert (
-            _DATA_PARALLEL_GROUP_WITH_CP_GLOO is not None
-        ), 'data parallel group-gloo with context parallel combined is not initialized'
+        assert _DATA_PARALLEL_GROUP_WITH_CP_GLOO is not None, (
+            "data parallel group-gloo with context parallel combined is not initialized"
+        )
         return _DATA_PARALLEL_GROUP_WITH_CP_GLOO
     else:
-        assert _DATA_PARALLEL_GROUP_GLOO is not None, 'data parallel group-gloo is not initialized'
-        assert partial_data_parallel == False, 'Partial DP for Optimizer needs to include CP'
+        assert _DATA_PARALLEL_GROUP_GLOO is not None, (
+            "data parallel group-gloo is not initialized"
+        )
+        assert partial_data_parallel == False, (
+            "Partial DP for Optimizer needs to include CP"
+        )
         return _DATA_PARALLEL_GROUP_GLOO
 
 
 def get_inter_partial_data_parallel_group():
     """Get the group spanning the different partial data-parallel groups."""
-    assert (
-        _INTER_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP is not None
-    ), 'Inter partial data parallel group is not initialized'
+    assert _INTER_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP is not None, (
+        "Inter partial data parallel group is not initialized"
+    )
     return _INTER_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP
 
 
 def get_context_parallel_group(check_initialized=True):
     """Get the context-parallel group the caller rank belongs to."""
     if check_initialized:
-        assert _CONTEXT_PARALLEL_GROUP is not None, 'context parallel group is not initialized'
+        assert _CONTEXT_PARALLEL_GROUP is not None, (
+            "context parallel group is not initialized"
+        )
     return _CONTEXT_PARALLEL_GROUP
 
 
 def get_context_parallel_global_ranks(check_initialized=True):
     """Get all global ranks of the context-parallel group that the caller rank belongs to."""
     if check_initialized:
-        assert (
-            _CONTEXT_PARALLEL_GLOBAL_RANKS is not None
-        ), 'context parallel group is not initialized'
+        assert _CONTEXT_PARALLEL_GLOBAL_RANKS is not None, (
+            "context parallel group is not initialized"
+        )
     return _CONTEXT_PARALLEL_GLOBAL_RANKS
 
 
@@ -1296,13 +1377,15 @@ def get_hierarchical_context_parallel_groups(check_initialized=True):
 
 def get_embedding_group():
     """Get the embedding group the caller rank belongs to."""
-    assert _EMBEDDING_GROUP is not None, 'embedding group is not initialized'
+    assert _EMBEDDING_GROUP is not None, "embedding group is not initialized"
     return _EMBEDDING_GROUP
 
 
 def get_position_embedding_group():
     """Get the position embedding group the caller rank belongs to."""
-    assert _POSITION_EMBEDDING_GROUP is not None, 'position embedding group is not initialized'
+    assert _POSITION_EMBEDDING_GROUP is not None, (
+        "position embedding group is not initialized"
+    )
     return _POSITION_EMBEDDING_GROUP
 
 
@@ -1310,47 +1393,47 @@ def get_amax_reduction_group(with_context_parallel=False, tp_only_amax_red=False
     """Get the FP8 amax reduction group the caller rank belongs to."""
     if with_context_parallel:
         if not tp_only_amax_red:
-            assert (
-                _TENSOR_AND_DATA_PARALLEL_GROUP_WITH_CP is not None
-            ), 'FP8 amax reduction group is not initialized'
+            assert _TENSOR_AND_DATA_PARALLEL_GROUP_WITH_CP is not None, (
+                "FP8 amax reduction group is not initialized"
+            )
             return _TENSOR_AND_DATA_PARALLEL_GROUP_WITH_CP
         else:
-            assert (
-                _TENSOR_AND_CONTEXT_PARALLEL_GROUP is not None
-            ), 'FP8 amax reduction group is not initialized'
+            assert _TENSOR_AND_CONTEXT_PARALLEL_GROUP is not None, (
+                "FP8 amax reduction group is not initialized"
+            )
             return _TENSOR_AND_CONTEXT_PARALLEL_GROUP
     else:
         if not tp_only_amax_red:
-            assert (
-                _TENSOR_AND_DATA_PARALLEL_GROUP is not None
-            ), 'FP8 amax reduction group is not initialized'
+            assert _TENSOR_AND_DATA_PARALLEL_GROUP is not None, (
+                "FP8 amax reduction group is not initialized"
+            )
             return _TENSOR_AND_DATA_PARALLEL_GROUP
         else:
-            assert (
-                _TENSOR_MODEL_PARALLEL_GROUP is not None
-            ), 'FP8 amax reduction group is not initialized'
+            assert _TENSOR_MODEL_PARALLEL_GROUP is not None, (
+                "FP8 amax reduction group is not initialized"
+            )
             return _TENSOR_MODEL_PARALLEL_GROUP
 
 
 def get_tensor_and_data_parallel_group(with_context_parallel=False):
     """Get the tensor- and data-parallel group the caller rank belongs to."""
     if with_context_parallel:
-        assert (
-            _TENSOR_AND_DATA_PARALLEL_GROUP_WITH_CP is not None
-        ), 'tensor and data parallel group is not initialized'
+        assert _TENSOR_AND_DATA_PARALLEL_GROUP_WITH_CP is not None, (
+            "tensor and data parallel group is not initialized"
+        )
         return _TENSOR_AND_DATA_PARALLEL_GROUP_WITH_CP
     else:
-        assert (
-            _TENSOR_AND_DATA_PARALLEL_GROUP is not None
-        ), 'tensor and data parallel group is not initialized'
+        assert _TENSOR_AND_DATA_PARALLEL_GROUP is not None, (
+            "tensor and data parallel group is not initialized"
+        )
         return _TENSOR_AND_DATA_PARALLEL_GROUP
 
 
 def get_tensor_and_context_parallel_group():
     """Get the tensor- and context-parallel group the caller rank belongs to."""
-    assert (
-        _TENSOR_AND_CONTEXT_PARALLEL_GROUP is not None
-    ), 'tensor and context parallel group is not initialized'
+    assert _TENSOR_AND_CONTEXT_PARALLEL_GROUP is not None, (
+        "tensor and context parallel group is not initialized"
+    )
     return _TENSOR_AND_CONTEXT_PARALLEL_GROUP
 
 
@@ -1473,7 +1556,9 @@ def is_pipeline_last_stage(ignore_virtual=False):
             != (virtual_pipeline_model_parallel_world_size - 1)
         ):
             return False
-    return get_pipeline_model_parallel_rank() == (get_pipeline_model_parallel_world_size() - 1)
+    return get_pipeline_model_parallel_rank() == (
+        get_pipeline_model_parallel_world_size() - 1
+    )
 
 
 def is_rank_in_embedding_group(ignore_virtual=False):
@@ -1498,7 +1583,10 @@ def is_rank_in_position_embedding_group():
     """Return true if current rank is in position embedding group, False otherwise."""
     rank = torch.distributed.get_rank()
     global _POSITION_EMBEDDING_GLOBAL_RANKS
-    return _POSITION_EMBEDDING_GLOBAL_RANKS is not None and rank in _POSITION_EMBEDDING_GLOBAL_RANKS
+    return (
+        _POSITION_EMBEDDING_GLOBAL_RANKS is not None
+        and rank in _POSITION_EMBEDDING_GLOBAL_RANKS
+    )
 
 
 def is_pipeline_stage_before_split(rank=None):
@@ -1580,7 +1668,9 @@ def is_pipeline_stage_at_split():
     stage executes encoder block for a model with both encoder and
     decoder."""
     rank = get_pipeline_model_parallel_rank()
-    return is_pipeline_stage_before_split(rank) and is_pipeline_stage_after_split(rank + 1)
+    return is_pipeline_stage_before_split(rank) and is_pipeline_stage_after_split(
+        rank + 1
+    )
 
 
 def get_virtual_pipeline_model_parallel_rank():
@@ -1604,16 +1694,18 @@ def get_virtual_pipeline_model_parallel_world_size():
 def get_tensor_model_parallel_src_rank():
     """Calculate the global rank corresponding to the first local rank
     in the tensor model parallel group."""
-    assert (
-        _TENSOR_MODEL_PARALLEL_GLOBAL_RANKS is not None
-    ), "Tensor model parallel group is not initialized"
+    assert _TENSOR_MODEL_PARALLEL_GLOBAL_RANKS is not None, (
+        "Tensor model parallel group is not initialized"
+    )
     return _TENSOR_MODEL_PARALLEL_GLOBAL_RANKS[0]
 
 
 def get_model_parallel_src_rank():
     """Calculate the global rank corresponding to the first local rank
     in the model parallel group."""
-    assert _MODEL_PARALLEL_GLOBAL_RANKS is not None, "Model parallel group is not initialized"
+    assert _MODEL_PARALLEL_GLOBAL_RANKS is not None, (
+        "Model parallel group is not initialized"
+    )
     return _MODEL_PARALLEL_GLOBAL_RANKS[0]
 
 
@@ -1621,18 +1713,22 @@ def get_data_parallel_src_rank(with_context_parallel=False):
     """Calculate the global rank corresponding to the first local rank
     in the data parallel group."""
     if with_context_parallel:
-        assert (
-            _DATA_PARALLEL_GLOBAL_RANKS_WITH_CP is not None
-        ), "Data parallel group with context parallel combined is not initialized"
+        assert _DATA_PARALLEL_GLOBAL_RANKS_WITH_CP is not None, (
+            "Data parallel group with context parallel combined is not initialized"
+        )
         return _DATA_PARALLEL_GLOBAL_RANKS_WITH_CP[0]
     else:
-        assert _DATA_PARALLEL_GLOBAL_RANKS is not None, "Data parallel group is not initialized"
+        assert _DATA_PARALLEL_GLOBAL_RANKS is not None, (
+            "Data parallel group is not initialized"
+        )
         return _DATA_PARALLEL_GLOBAL_RANKS[0]
 
 
 def get_pipeline_model_parallel_first_rank():
     """Return the global rank of the first stage in the current rank's pipeline."""
-    assert _PIPELINE_GLOBAL_RANKS is not None, "Pipeline parallel group is not initialized"
+    assert _PIPELINE_GLOBAL_RANKS is not None, (
+        "Pipeline parallel group is not initialized"
+    )
     if isinstance(_PIPELINE_GLOBAL_RANKS[0], list):
         # I assume the first rank is the same for all pp groups right now.
         for rank_group in _PIPELINE_GLOBAL_RANKS:
@@ -1644,7 +1740,9 @@ def get_pipeline_model_parallel_first_rank():
 
 def get_pipeline_model_parallel_last_rank():
     """Return the global rank of the last stage in the current rank's pipeline."""
-    assert _PIPELINE_GLOBAL_RANKS is not None, "Pipeline parallel group is not initialized"
+    assert _PIPELINE_GLOBAL_RANKS is not None, (
+        "Pipeline parallel group is not initialized"
+    )
     last_rank_local = get_pipeline_model_parallel_world_size() - 1
     if isinstance(_PIPELINE_GLOBAL_RANKS[0], list):
         return [group[last_rank_local] for group in _PIPELINE_GLOBAL_RANKS]
@@ -1658,7 +1756,9 @@ def get_pipeline_model_parallel_next_rank():
 
     If it is just part of one group, an int is returned, otherwise a list of ints.
     """
-    assert _PIPELINE_GLOBAL_RANKS is not None, "Pipeline parallel group is not initialized"
+    assert _PIPELINE_GLOBAL_RANKS is not None, (
+        "Pipeline parallel group is not initialized"
+    )
     rank_in_pipeline = get_pipeline_model_parallel_rank()
     world_size = get_pipeline_model_parallel_world_size()
     if isinstance(_PIPELINE_GLOBAL_RANKS[0], list):
@@ -1676,7 +1776,9 @@ def get_pipeline_model_parallel_prev_rank():
 
     If it is just part of one group, an int is returned, otherwise a list of ints.
     """
-    assert _PIPELINE_GLOBAL_RANKS is not None, "Pipeline parallel group is not initialized"
+    assert _PIPELINE_GLOBAL_RANKS is not None, (
+        "Pipeline parallel group is not initialized"
+    )
     rank_in_pipeline = get_pipeline_model_parallel_rank()
     world_size = get_pipeline_model_parallel_world_size()
     if isinstance(_PIPELINE_GLOBAL_RANKS[0], list):
@@ -1688,7 +1790,9 @@ def get_pipeline_model_parallel_prev_rank():
         return _PIPELINE_GLOBAL_RANKS[(rank_in_pipeline - 1) % world_size]
 
 
-def get_data_parallel_world_size(with_context_parallel=False, partial_data_parallel=False):
+def get_data_parallel_world_size(
+    with_context_parallel=False, partial_data_parallel=False
+):
     """Return world size for the data parallel group."""
     global _MPU_DATA_PARALLEL_WORLD_SIZE
     if _MPU_DATA_PARALLEL_WORLD_SIZE is not None:
@@ -1745,7 +1849,9 @@ def get_context_parallel_rank():
 def get_tensor_and_context_parallel_world_size():
     """Return world size for the tensor and context-parallel group."""
     if torch.distributed.is_available() and torch.distributed.is_initialized():
-        return torch.distributed.get_world_size(group=get_tensor_and_context_parallel_group())
+        return torch.distributed.get_world_size(
+            group=get_tensor_and_context_parallel_group()
+        )
     else:
         return 0
 
@@ -1758,13 +1864,13 @@ def get_tensor_and_context_parallel_rank():
         return 0
 
 
-### Expert-related parallel states functions
+# Expert-related parallel states functions
 def get_expert_model_parallel_group(check_initialized=True):
     """Get the expert-model-parallel group the caller rank belongs to."""
     if check_initialized:
-        assert (
-            _EXPERT_MODEL_PARALLEL_GROUP is not None
-        ), 'expert model parallel group is not initialized'
+        assert _EXPERT_MODEL_PARALLEL_GROUP is not None, (
+            "expert model parallel group is not initialized"
+        )
     return _EXPERT_MODEL_PARALLEL_GROUP
 
 
@@ -1803,9 +1909,9 @@ def set_expert_model_parallel_rank(rank):
 def get_expert_tensor_parallel_group(check_initialized=True):
     """Get the expert-tensor-parallel group the caller rank belongs to."""
     if check_initialized:
-        assert (
-            _EXPERT_TENSOR_PARALLEL_GROUP is not None
-        ), 'Expert tensor parallel group is not initialized'
+        assert _EXPERT_TENSOR_PARALLEL_GROUP is not None, (
+            "Expert tensor parallel group is not initialized"
+        )
     return _EXPERT_TENSOR_PARALLEL_GROUP
 
 
@@ -1818,7 +1924,9 @@ def get_expert_tensor_parallel_world_size():
     if not _EXPERT_TENSOR_PARALLEL_GROUP:
         return _MPU_TENSOR_MODEL_PARALLEL_WORLD_SIZE
     else:
-        return torch.distributed.get_world_size(group=get_expert_tensor_parallel_group())
+        return torch.distributed.get_world_size(
+            group=get_expert_tensor_parallel_group()
+        )
 
 
 def set_expert_tensor_parallel_world_size(world_size):
@@ -1848,9 +1956,9 @@ def set_expert_tensor_parallel_rank(rank):
 def get_expert_tensor_and_model_parallel_group(check_initialized=True):
     """Get the expert-tensor and expert-model group the caller rank belongs to."""
     if check_initialized:
-        assert (
-            _EXPERT_TENSOR_AND_MODEL_PARALLEL_GROUP is not None
-        ), 'Expert tensor and model parallel group is not initialized'
+        assert _EXPERT_TENSOR_AND_MODEL_PARALLEL_GROUP is not None, (
+            "Expert tensor and model parallel group is not initialized"
+        )
     return _EXPERT_TENSOR_AND_MODEL_PARALLEL_GROUP
 
 
@@ -1868,22 +1976,26 @@ def get_expert_tensor_and_model_parallel_world_size():
 def get_expert_tensor_and_model_parallel_rank():
     """Return caller's rank in the joint tensor- and expert-model-parallel group."""
     if torch.distributed.is_available() and torch.distributed.is_initialized():
-        return torch.distributed.get_rank(group=get_expert_tensor_and_model_parallel_group())
+        return torch.distributed.get_rank(
+            group=get_expert_tensor_and_model_parallel_group()
+        )
     else:
         return 0
 
 
 def get_expert_tensor_model_pipeline_parallel_group():
     """Get expert tensor-model-pipeline parallel group."""
-    assert (
-        _EXPERT_TENSOR_MODEL_PIPELINE_PARALLEL_GROUP is not None
-    ), 'Expert tensor-model-pipeline parallel group is not initialized'
+    assert _EXPERT_TENSOR_MODEL_PIPELINE_PARALLEL_GROUP is not None, (
+        "Expert tensor-model-pipeline parallel group is not initialized"
+    )
     return _EXPERT_TENSOR_MODEL_PIPELINE_PARALLEL_GROUP
 
 
 def get_expert_data_parallel_group():
     """Get expert data parallel group."""
-    assert _EXPERT_DATA_PARALLEL_GROUP is not None, 'Expert data parallel group is not initialized'
+    assert _EXPERT_DATA_PARALLEL_GROUP is not None, (
+        "Expert data parallel group is not initialized"
+    )
     return _EXPERT_DATA_PARALLEL_GROUP
 
 
@@ -1899,9 +2011,9 @@ def get_data_modulo_expert_parallel_group():
 
 def get_expert_data_parallel_group_gloo():
     """Get expert data parallel group-gloo."""
-    assert (
-        _EXPERT_DATA_PARALLEL_GROUP_GLOO is not None
-    ), 'Expert data parallel group-gloo is not initialized'
+    assert _EXPERT_DATA_PARALLEL_GROUP_GLOO is not None, (
+        "Expert data parallel group-gloo is not initialized"
+    )
     return _EXPERT_DATA_PARALLEL_GROUP_GLOO
 
 
@@ -1913,19 +2025,19 @@ def get_expert_data_parallel_rank():
         return 0
 
 
-### End of expert-related functions region
+# End of expert-related functions region
 
 
 def _set_global_memory_buffer():
     """Initialize global buffer."""
     global _GLOBAL_MEMORY_BUFFER
-    assert _GLOBAL_MEMORY_BUFFER is None, 'global memory buffer is already initialized'
+    assert _GLOBAL_MEMORY_BUFFER is None, "global memory buffer is already initialized"
     _GLOBAL_MEMORY_BUFFER = GlobalMemoryBuffer()
 
 
 def get_global_memory_buffer():
     """Return the global GlobalMemoryBuffer object"""
-    assert _GLOBAL_MEMORY_BUFFER is not None, 'global memory buffer is not initialized'
+    assert _GLOBAL_MEMORY_BUFFER is not None, "global memory buffer is not initialized"
     return _GLOBAL_MEMORY_BUFFER
 
 
@@ -1945,13 +2057,18 @@ def get_all_ranks():
         get_pipeline_model_parallel_rank(),
         get_expert_model_parallel_rank(),
     ]
-    return '_'.join(map(lambda x: str(x or 0), ranks))
+    return "_".join(map(lambda x: str(x or 0), ranks))
 
 
 def get_moe_layer_wise_logging_tracker():
     """Return the moe layer wise tracker."""
     global _MOE_LAYER_WISE_LOGGING_TRACKER
     return _MOE_LAYER_WISE_LOGGING_TRACKER
+
+
+def get_moe_layer_wise_load_state_tracker():
+    global _MOE_LAYER_WISE_LOAD_STATE_TRACKER
+    return _MOE_LAYER_WISE_LOAD_STATE_TRACKER
 
 
 def destroy_model_parallel():
@@ -2019,7 +2136,9 @@ def destroy_model_parallel():
     global _DATA_PARALLEL_GROUP_GLOO
     if (
         _DATA_PARALLEL_GROUP_GLOO is not None
-        and torch.distributed.distributed_c10d._world.pg_map.get(_DATA_PARALLEL_GROUP_GLOO, None)
+        and torch.distributed.distributed_c10d._world.pg_map.get(
+            _DATA_PARALLEL_GROUP_GLOO, None
+        )
         is not None
     ):
         torch.distributed.destroy_process_group(_DATA_PARALLEL_GROUP_GLOO)
@@ -2033,7 +2152,8 @@ def destroy_model_parallel():
         )
         is not None
     ):
-        torch.distributed.destroy_process_group(_DATA_PARALLEL_GROUP_WITH_CP_GLOO)
+        torch.distributed.destroy_process_group(
+            _DATA_PARALLEL_GROUP_WITH_CP_GLOO)
     _DATA_PARALLEL_GROUP_WITH_CP_GLOO = None
 
     # Destroy parallel state related to expert parallelism.
@@ -2072,7 +2192,8 @@ def destroy_model_parallel():
         )
         is not None
     ):
-        torch.distributed.destroy_process_group(_EXPERT_DATA_PARALLEL_GROUP_GLOO)
+        torch.distributed.destroy_process_group(
+            _EXPERT_DATA_PARALLEL_GROUP_GLOO)
     _EXPERT_DATA_PARALLEL_GROUP_GLOO = None
     # End of expert parallelism destroy.
 
