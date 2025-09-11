@@ -18,7 +18,6 @@ from megatron.core.transformer.moe.token_dispatcher import (
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_config import TransformerConfig
 
-
 @dataclass
 class MoESubmodules:
     """MoE Layer Submodule spec"""
@@ -131,12 +130,14 @@ class MoELayer(BaseMoELayer):
             (dispatched_input, tokens_per_expert) = self.token_dispatcher.token_permutation(
                 hidden_states, probs, routing_map
             )
+            # print(f"rank{dist.get_rank()}: "+f"{tokens_per_expert}")
             expert_output, mlp_bias = self.experts(dispatched_input, tokens_per_expert)
             output, mlp_bias = self.token_dispatcher.token_unpermutation(expert_output, mlp_bias)
             if self.use_shared_expert and not self.shared_expert_overlap:
                 # if shared_expert_overlap is True, the expert calculation happens in
                 # the token_dispatcher to overlap communications and computations
                 output = (self.shared_experts(hidden_states) + output) / 2
+            output = output*4
             return output, mlp_bias
 
         if self.moe_layer_recompute:

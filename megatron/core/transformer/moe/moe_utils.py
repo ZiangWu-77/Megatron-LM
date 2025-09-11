@@ -455,7 +455,6 @@ def group_limited_topk(
 
     return probs, top_indices
 
-
 def topk_softmax_with_capacity(
     logits: torch.Tensor,
     topk: int,
