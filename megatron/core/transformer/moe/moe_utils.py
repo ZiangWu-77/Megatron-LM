@@ -455,6 +455,69 @@ def group_limited_topk(
 
     return probs, top_indices
 
+def group_granularity_topk(
+    scores: torch.Tensor,
+    topk: int = 1,
+    num_experts: int = 80,
+    num_groups: int = 16,
+):
+    """
+    Selects top-k experts within each predefined group.
+
+    The experts are assumed to be grouped contiguously. For example, with 80 experts
+    and 16 groups, the groups are [0-4], [5-9], ..., [75-79].
+
+    Args:
+        scores (torch.Tensor): The input tensor with expert scores.
+                               Shape: (..., num_experts), e.g., (batch_size, num_experts).
+        topk (int): The number of experts to select from each group.
+        num_experts (int): The total number of experts.
+        num_groups (int): The total number of groups.
+
+    Returns:
+        Tuple[torch.Tensor, torch.Tensor]:
+            - final_probs (torch.Tensor): The scores of the selected experts.
+                                          Shape: (..., num_groups * topk).
+            - final_indices (torch.Tensor): The global indices of the selected experts.
+                                            Shape: (..., num_groups * topk).
+    """
+    # 1. Validate inputs and calculate group size
+    if num_experts % num_groups != 0:
+        raise ValueError(f"num_experts ({num_experts}) must be divisible by num_groups ({num_groups}).")
+    experts_per_group = num_experts // num_groups
+
+    # The original shape could be (batch_size, num_experts) or (batch_size, seq_len, num_experts), etc.
+    # We get all leading dimensions (the "...")
+    batch_shape = scores.shape[:-1]
+
+    # Reshape the last dimension (num_experts) into (num_groups, experts_per_group)
+    grouped_scores = scores.view(*batch_shape, num_groups, experts_per_group)
+
+    # We perform topk on the last dimension, which corresponds to the experts within a group.
+    # top_k_probs_in_group: shape (..., num_groups, topk)
+    # top_k_indices_in_group: shape (..., num_groups, topk), indices are relative to the group (0 to experts_per_group-1)
+    top_k_probs_in_group, top_k_indices_in_group = torch.topk(
+        grouped_scores, k=topk, dim=-1
+    )
+
+    # Create an offset tensor for each group: [0, 5, 10, ..., 75]
+    offset = torch.arange(
+        0, num_experts, step=experts_per_group, device=scores.device, dtype=torch.long
+    )
+    # Reshape offset for broadcasting: (num_groups,) -> (num_groups, 1)
+    # The offset will be added to each of the `topk` indices in its group.
+    offset_reshaped = offset.view(num_groups, 1)
+    
+    # Broadcasting makes this work: (..., 16, k) + (16, 1) -> (..., 16, k)
+    absolute_indices = top_k_indices_in_group + offset_reshaped
+
+    # Shape: (..., num_groups, topk) -> (..., num_groups * topk)
+    final_probs = top_k_probs_in_group.flatten(start_dim=-2)
+    final_indices = absolute_indices.flatten(start_dim=-2)
+
+    return final_probs, final_indices
+    
+
 
 def topk_softmax_with_capacity(
     logits: torch.Tensor,
@@ -469,6 +532,7 @@ def topk_softmax_with_capacity(
     deterministic_mode: bool = False,
     score_function: str = "softmax",
     expert_bias: Optional[torch.Tensor] = None,
+    granularity_topk: bool = True,
 ):
     """Apply capacity and padding to the top-k selection.
     Args:
@@ -512,6 +576,10 @@ def topk_softmax_with_capacity(
                 num_experts=num_experts,
                 num_groups=num_groups,
                 group_topk=group_topk,
+            )
+        if granularity_topk:
+            return group_granularity_topk(
+                scores=scores,
             )
         else:
             return torch.topk(scores, k=topk, dim=1)

@@ -136,7 +136,7 @@ class MoELayer(BaseMoELayer):
             if self.use_shared_expert and not self.shared_expert_overlap:
                 # if shared_expert_overlap is True, the expert calculation happens in
                 # the token_dispatcher to overlap communications and computations
-                output = (self.shared_experts(hidden_states) + output) / 2
+                output = (self.shared_experts(hidden_states) + output*16) / 2
             return output, mlp_bias
 
         if self.moe_layer_recompute:
